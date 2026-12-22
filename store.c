@@ -139,25 +139,21 @@ fw_store_serialize(StringInfo out, const FwKey *add, const char *query,
 }
 
 /*
- * Make shared memory's approved rules those in data, which has passed
- * fw_format_problem().  Call counts and pending rules are kept.
+ * Remove the approved rules that data doesn't hold.  Caller holds the lock
+ * exclusively.
  */
-void
-fw_store_apply(const char *data, int len)
+static void
+remove_stale(const char *data, int len)
 {
 	FwReader	r;
 	FwRecord	record;
 	HASH_SEQ_STATUS seq;
 	FwEntry    *entry;
-	uint32		dropped = 0;
-
-	LWLockAcquire(fw->lock, LW_EXCLUSIVE);
 
 	hash_seq_init(&seq, fw_rules);
 	while ((entry = hash_seq_search(&seq)) != NULL)
 		entry->seen = false;
 
-	/* mark the entries that stay, then remove the others to make room */
 	(void) fw_format_open(&r, data, len);
 	for (uint32 i = 0; i < r.count && fw_format_next(&r, &record); i++)
 	{
@@ -173,28 +169,49 @@ fw_store_apply(const char *data, int len)
 			fw->approved--;
 			hash_search(fw_rules, &entry->key, HASH_REMOVE, NULL);
 		}
+}
+
+/* Approve one rule.  Returns false if there is no room for it. */
+static bool
+approve_record(const FwRecord *record)
+{
+	bool		found;
+	FwEntry    *entry = hash_search(fw_rules, &record->key, HASH_FIND, NULL);
+
+	if ((!entry || !entry->approved) && fw->approved >= fw_max_rules)
+		return false;
+	entry = enter_rule(&record->key, &found);
+	if (!entry->approved)
+	{
+		if (found)
+			fw->pending--;
+		entry->approved = true;
+		fw->approved++;
+	}
+	set_text(entry, record->query, record->query_len, record->encoding);
+	return true;
+}
+
+/*
+ * Make shared memory's approved rules those in data, which has passed
+ * fw_format_problem().  Call counts and pending rules are kept.
+ */
+void
+fw_store_apply(const char *data, int len)
+{
+	FwReader	r;
+	FwRecord	record;
+	uint32		dropped = 0;
+
+	LWLockAcquire(fw->lock, LW_EXCLUSIVE);
+
+	/* first, to make room */
+	remove_stale(data, len);
 
 	(void) fw_format_open(&r, data, len);
 	for (uint32 i = 0; i < r.count && fw_format_next(&r, &record); i++)
-	{
-		bool		found;
-
-		entry = hash_search(fw_rules, &record.key, HASH_FIND, NULL);
-		if ((!entry || !entry->approved) && fw->approved >= fw_max_rules)
-		{
+		if (!approve_record(&record))
 			dropped++;
-			continue;
-		}
-		entry = enter_rule(&record.key, &found);
-		if (!entry->approved)
-		{
-			if (found)
-				fw->pending--;
-			entry->approved = true;
-			fw->approved++;
-		}
-		set_text(entry, record.query, record.query_len, record.encoding);
-	}
 
 	LWLockRelease(fw->lock);
 

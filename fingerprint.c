@@ -447,6 +447,17 @@ put_const(Walker *c, const Const *node)
 
 /* ---------------- canonical forms ---------------- */
 
+/* A constant or external parameter, possibly relabeled. */
+static bool
+is_plain_value(const Node *item)
+{
+	while (item && IsA(item, RelabelType))
+		item = (const Node *) ((const RelabelType *) item)->arg;
+	return item && (IsA(item, Const) ||
+					(IsA(item, Param) &&
+					 ((const Param *) item)->paramkind == PARAM_EXTERN));
+}
+
 /*
  * x IN (1, 2, 3): if every element of the array is a constant or a parameter
  * with the same encoding, write it once, without the length.
@@ -469,14 +480,9 @@ put_collapsed_array(Walker *c, const Node *node)
 
 	foreach(lc, array->elements)
 	{
-		const Node *item = lfirst(lc);
 		StringInfo	encoded;
 
-		while (item && IsA(item, RelabelType))
-			item = (const Node *) ((const RelabelType *) item)->arg;
-		if (!item || !(IsA(item, Const) ||
-					   (IsA(item, Param) &&
-						((const Param *) item)->paramkind == PARAM_EXTERN)))
+		if (!is_plain_value(lfirst(lc)))
 			return false;
 
 		encoded = encode_apart(c, lfirst(lc));
@@ -741,61 +747,453 @@ put_var(Walker *c, const Var *n)
 			break; \
 		}
 
-static void
-put_node(Walker *c, const void *node)
+/* Function, aggregate and window function calls. */
+static bool
+put_call_node(Walker *c, const void *node)
 {
-	check_stack_depth();
-
-	if (c->unsupported)
-		return;
-	if (node == NULL)
-	{
-		put_tag(c, FW_NULL);
-		return;
-	}
-
 	switch (nodeTag(node))
 	{
-		case T_List:
-			{
-				ListCell   *lc;
-
-				put_tag(c, FW_LIST);
-				put_int(c, list_length(node));
-				foreach(lc, (const List *) node)
-					put_node(c, lfirst(lc));
-				break;
-			}
-		case T_IntList:
-			{
-				ListCell   *lc;
-
-				put_tag(c, FW_INTLIST);
-				put_int(c, list_length(node));
-				foreach(lc, (const List *) node)
-					put_int(c, lfirst_int(lc));
-				break;
-			}
-			NODE_CASE(String, FW_STRING)
-			STR(sval);
+			NODE_CASE(FuncExpr, FW_FUNCEXPR)
+			FUNC(funcid);
+			TYPE(funcresulttype);
+			INT(funcretset);
+			INT(funcvariadic);
+			COLL(funccollid);
+			COLL(inputcollid);
+			NODE(args);
 			END_CASE
 
-		case T_Query:
-			put_query(c, node);
-			break;
-		case T_RangeTblEntry:
-			put_range_table_entry(c, node);
-			break;
-		case T_Var:
-			put_var(c, node);
-			break;
-		case T_Const:
-			put_const(c, node);
-			break;
-		case T_BoolExpr:
-			put_bool_expr(c, node);
-			break;
+			NODE_CASE(NamedArgExpr, FW_NAMEDARG)
+			NODE(arg);
+			STR(name);
+			INT(argnumber);
+			END_CASE
 
+			NODE_CASE(Aggref, FW_AGGREF)
+			FUNC(aggfnoid);
+			TYPE(aggtype);
+			COLL(aggcollid);
+			COLL(inputcollid);
+			TYPES(aggargtypes);
+			NODE(aggdirectargs);
+			NODE(args);
+			NODE(aggorder);
+			NODE(aggdistinct);
+			NODE(aggfilter);
+			INT(aggstar);
+			INT(aggvariadic);
+			INT(aggkind);
+			INT(agglevelsup);
+			END_CASE
+
+			NODE_CASE(GroupingFunc, FW_GROUPINGFUNC)
+			NODE(args);
+			NODE(refs);
+			INT(agglevelsup);
+			END_CASE
+
+			NODE_CASE(WindowFunc, FW_WINDOWFUNC)
+			FUNC(winfnoid);
+			TYPE(wintype);
+			COLL(wincollid);
+			COLL(inputcollid);
+			NODE(args);
+			NODE(aggfilter);
+			INT(winref);
+			INT(winstar);
+			INT(winagg);
+#if PG_VERSION_NUM >= 170000
+			NODE(runCondition);
+#endif
+#if PG_VERSION_NUM >= 190000
+			INT(ignore_nulls);
+#endif
+			END_CASE
+#if PG_VERSION_NUM >= 170000
+			NODE_CASE(WindowFuncRunCondition, FW_RUNCONDITION)
+			OPER(opno);
+			COLL(inputcollid);
+			INT(wfunc_left);
+			NODE(arg);
+			END_CASE
+
+			NODE_CASE(MergeSupportFunc, FW_MERGESUPPORT)
+			TYPE(msftype);
+			COLL(msfcollid);
+			END_CASE
+#endif
+
+		default:
+			return false;
+	}
+	return true;
+}
+
+/* Operators, parameters, subscripts and sublinks. */
+static bool
+put_operator_node(Walker *c, const void *node)
+{
+	switch (nodeTag(node))
+	{
+			NODE_CASE(Param, FW_PARAM)
+			INT(paramkind);
+			/* which of the client's values goes where is up to the client */
+			if (n->paramkind != PARAM_EXTERN)
+				INT(paramid);
+			TYPE(paramtype);
+			INT(paramtypmod);
+			COLL(paramcollid);
+			END_CASE
+
+			NODE_CASE(SubscriptingRef, FW_SUBSCRIPTING)
+			TYPE(refcontainertype);
+			TYPE(refelemtype);
+			TYPE(refrestype);
+			INT(reftypmod);
+			COLL(refcollid);
+			NODE(refupperindexpr);
+			NODE(reflowerindexpr);
+			NODE(refexpr);
+			NODE(refassgnexpr);
+			END_CASE
+
+		case T_OpExpr:
+		case T_DistinctExpr:
+		case T_NullIfExpr:
+			{
+				const OpExpr *n = node;
+
+				put_tag(c, nodeTag(node) == T_OpExpr ? FW_OPEXPR :
+						nodeTag(node) == T_DistinctExpr ? FW_DISTINCTEXPR :
+						FW_NULLIFEXPR);
+				OPER(opno);
+				TYPE(opresulttype);
+				INT(opretset);
+				COLL(opcollid);
+				COLL(inputcollid);
+				NODE(args);
+				break;
+			}
+
+			NODE_CASE(ScalarArrayOpExpr, FW_SCALARARRAYOP)
+			OPER(opno);
+			INT(useOr);
+			COLL(inputcollid);
+			put_node(c, linitial(n->args));
+			if (!put_collapsed_array(c, lsecond(n->args)))
+				put_node(c, lsecond(n->args));
+			END_CASE
+
+			NODE_CASE(SubLink, FW_SUBLINK)
+			INT(subLinkType);
+			INT(subLinkId);
+			NODE(testexpr);
+			NODE(subselect);
+			END_CASE
+
+		default:
+			return false;
+	}
+	return true;
+}
+
+/* Casts, field access and domains. */
+static bool
+put_cast_node(Walker *c, const void *node)
+{
+	switch (nodeTag(node))
+	{
+			NODE_CASE(FieldSelect, FW_FIELDSELECT)
+			NODE(arg);
+			put_field(c, exprType((const Node *) n->arg), n->fieldnum);
+			TYPE(resulttype);
+			INT(resulttypmod);
+			COLL(resultcollid);
+			END_CASE
+
+			NODE_CASE(FieldStore, FW_FIELDSTORE)
+			ListCell   *lc;
+
+			NODE(arg);
+			NODE(newvals);
+			put_int(c, list_length(n->fieldnums));
+			foreach(lc, n->fieldnums)
+				put_field(c, n->resulttype, lfirst_int(lc));
+			TYPE(resulttype);
+			END_CASE
+
+			NODE_CASE(RelabelType, FW_RELABEL)
+			NODE(arg);
+			TYPE(resulttype);
+			INT(resulttypmod);
+			COLL(resultcollid);
+			END_CASE
+
+			NODE_CASE(CoerceViaIO, FW_COERCEVIAIO)
+			NODE(arg);
+			TYPE(resulttype);
+			COLL(resultcollid);
+			if (is_reg_type(getBaseType(n->resulttype)))
+				c->sensitive = true;
+			END_CASE
+
+			NODE_CASE(ArrayCoerceExpr, FW_ARRAYCOERCE)
+			NODE(arg);
+			NODE(elemexpr);
+			TYPE(resulttype);
+			INT(resulttypmod);
+			COLL(resultcollid);
+			END_CASE
+
+			NODE_CASE(ConvertRowtypeExpr, FW_CONVERTROWTYPE)
+			NODE(arg);
+			TYPE(resulttype);
+			END_CASE
+
+			NODE_CASE(CollateExpr, FW_COLLATE)
+			NODE(arg);
+			COLL(collOid);
+			END_CASE
+
+			NODE_CASE(CoerceToDomain, FW_COERCETODOMAIN)
+			NODE(arg);
+			TYPE(resulttype);
+			INT(resulttypmod);
+			COLL(resultcollid);
+			END_CASE
+
+			NODE_CASE(CoerceToDomainValue, FW_COERCETODOMAINVALUE)
+			TYPE(typeId);
+			INT(typeMod);
+			COLL(collation);
+			END_CASE
+
+			NODE_CASE(SetToDefault, FW_SETTODEFAULT)
+			TYPE(typeId);
+			INT(typeMod);
+			COLL(collation);
+			END_CASE
+
+		default:
+			return false;
+	}
+	return true;
+}
+
+/* Conditionals and tests. */
+static bool
+put_test_node(Walker *c, const void *node)
+{
+	switch (nodeTag(node))
+	{
+			NODE_CASE(CaseExpr, FW_CASE)
+			TYPE(casetype);
+			COLL(casecollid);
+			NODE(arg);
+			NODE(args);
+			NODE(defresult);
+			END_CASE
+
+			NODE_CASE(CaseWhen, FW_CASEWHEN)
+			NODE(expr);
+			NODE(result);
+			END_CASE
+
+			NODE_CASE(CaseTestExpr, FW_CASETEST)
+			TYPE(typeId);
+			INT(typeMod);
+			COLL(collation);
+			END_CASE
+
+			NODE_CASE(CoalesceExpr, FW_COALESCE)
+			TYPE(coalescetype);
+			COLL(coalescecollid);
+			NODE(args);
+			END_CASE
+
+			NODE_CASE(MinMaxExpr, FW_MINMAX)
+			TYPE(minmaxtype);
+			COLL(minmaxcollid);
+			COLL(inputcollid);
+			INT(op);
+			NODE(args);
+			END_CASE
+
+			NODE_CASE(NullTest, FW_NULLTEST)
+			NODE(arg);
+			INT(nulltesttype);
+			INT(argisrow);
+			END_CASE
+
+			NODE_CASE(BooleanTest, FW_BOOLEANTEST)
+			NODE(arg);
+			INT(booltesttype);
+			END_CASE
+
+		default:
+			return false;
+	}
+	return true;
+}
+
+/* Arrays, rows and other sources of values. */
+static bool
+put_value_node(Walker *c, const void *node)
+{
+	switch (nodeTag(node))
+	{
+			NODE_CASE(ArrayExpr, FW_ARRAY)
+			TYPE(array_typeid);
+			COLL(array_collid);
+			TYPE(element_typeid);
+			NODE(elements);
+			INT(multidims);
+			END_CASE
+
+			NODE_CASE(RowExpr, FW_ROW)
+			NODE(args);
+			TYPE(row_typeid);
+			NODE(colnames);
+			END_CASE
+
+			NODE_CASE(RowCompareExpr, FW_ROWCOMPARE)
+			ListCell   *lc;
+
+#if PG_VERSION_NUM >= 180000
+			INT(cmptype);
+#else
+			INT(rctype);
+#endif
+			put_int(c, list_length(n->opnos));
+			foreach(lc, n->opnos)
+				put_operator(c, lfirst_oid(lc));
+			COLLS(inputcollids);
+			NODE(largs);
+			NODE(rargs);
+			END_CASE
+
+			NODE_CASE(SQLValueFunction, FW_SQLVALUE)
+			INT(op);
+			TYPE(type);
+			INT(typmod);
+			END_CASE
+
+			NODE_CASE(CurrentOfExpr, FW_CURRENTOF)
+			INT(cvarno);
+			INT(cursor_param);
+			END_CASE
+
+			NODE_CASE(NextValueExpr, FW_NEXTVALUE)
+			REL(seqid);
+			TYPE(typeId);
+			END_CASE
+
+			NODE_CASE(InferenceElem, FW_INFERENCEELEM)
+			NODE(expr);
+			COLL(infercollid);
+			put_opclass(c, n->inferopclass);
+			END_CASE
+#if PG_VERSION_NUM >= 180000
+			NODE_CASE(ReturningExpr, FW_RETURNING)
+			INT(retlevelsup);
+			INT(retold);
+			NODE(retexpr);
+			END_CASE
+#endif
+
+		default:
+			return false;
+	}
+	return true;
+}
+
+/* Targets, the join tree, ON CONFLICT and MERGE. */
+static bool
+put_jointree_node(Walker *c, const void *node)
+{
+	switch (nodeTag(node))
+	{
+			NODE_CASE(TargetEntry, FW_TARGETENTRY)
+			NODE(expr);
+			INT(resno);
+			INT(ressortgroupref);
+			INT(resjunk);
+			END_CASE
+
+			NODE_CASE(RangeTblRef, FW_RANGETBLREF)
+			INT(rtindex);
+			END_CASE
+
+			NODE_CASE(JoinExpr, FW_JOINEXPR)
+			INT(jointype);
+			INT(isNatural);
+			NODE(larg);
+			NODE(rarg);
+			NODE(usingClause);
+			NODE(quals);
+			INT(rtindex);
+			END_CASE
+
+			NODE_CASE(FromExpr, FW_FROMEXPR)
+			NODE(fromlist);
+			NODE(quals);
+			END_CASE
+
+			NODE_CASE(OnConflictExpr, FW_ONCONFLICT)
+			const Query *query = outer_query(c, 0);
+
+			if (!query)
+				break;
+			INT(action);
+			NODE(arbiterElems);
+			NODE(arbiterWhere);
+			put_str(c, OidIsValid(n->constraint) ?
+					get_constraint_name(n->constraint) : NULL);
+			put_target_list(c, n->onConflictSet, target_relation(query));
+			NODE(onConflictWhere);
+			INT(exclRelIndex);
+			NODE(exclRelTlist);
+#if PG_VERSION_NUM >= 190000
+			INT(lockStrength);
+#endif
+			END_CASE
+
+			NODE_CASE(MergeAction, FW_MERGEACTION)
+			const Query *query = outer_query(c, 0);
+			Oid			target;
+			ListCell   *lc;
+
+			if (!query)
+				break;
+			target = target_relation(query);
+#if PG_VERSION_NUM >= 170000
+			INT(matchKind);
+#else
+			INT(matched);
+#endif
+			INT(commandType);
+			INT(override);
+			NODE(qual);
+			put_target_list(c, n->targetList,
+							n->commandType == CMD_INSERT ||
+							n->commandType == CMD_UPDATE ? target : InvalidOid);
+			put_int(c, list_length(n->updateColnos));
+			foreach(lc, n->updateColnos)
+				put_str(c, get_attname(target, lfirst_int(lc), true));
+			END_CASE
+
+		default:
+			return false;
+	}
+	return true;
+}
+
+/* Sorting, grouping, windows, locking and sampling. */
+static bool
+put_clause_node(Walker *c, const void *node)
+{
+	switch (nodeTag(node))
+	{
 			NODE_CASE(TableSampleClause, FW_TABLESAMPLE)
 			FUNC(tsmhandler);
 			NODE(args);
@@ -876,6 +1274,18 @@ put_node(Walker *c, const void *node)
 			INT(cascaded);
 			END_CASE
 
+		default:
+			return false;
+	}
+	return true;
+}
+
+/* WITH, set operations and functions in FROM. */
+static bool
+put_with_node(Walker *c, const void *node)
+{
+	switch (nodeTag(node))
+	{
 			NODE_CASE(CommonTableExpr, FW_CTE)
 			INT(ctematerialized);
 			NODE(ctequery);
@@ -902,75 +1312,6 @@ put_node(Walker *c, const void *node)
 			OPER(cycle_mark_neop);
 			END_CASE
 
-			NODE_CASE(TargetEntry, FW_TARGETENTRY)
-			NODE(expr);
-			INT(resno);
-			INT(ressortgroupref);
-			INT(resjunk);
-			END_CASE
-
-			NODE_CASE(RangeTblRef, FW_RANGETBLREF)
-			INT(rtindex);
-			END_CASE
-
-			NODE_CASE(JoinExpr, FW_JOINEXPR)
-			INT(jointype);
-			INT(isNatural);
-			NODE(larg);
-			NODE(rarg);
-			NODE(usingClause);
-			NODE(quals);
-			INT(rtindex);
-			END_CASE
-
-			NODE_CASE(FromExpr, FW_FROMEXPR)
-			NODE(fromlist);
-			NODE(quals);
-			END_CASE
-
-			NODE_CASE(OnConflictExpr, FW_ONCONFLICT)
-			const Query *query = outer_query(c, 0);
-
-			if (!query)
-				break;
-			INT(action);
-			NODE(arbiterElems);
-			NODE(arbiterWhere);
-			put_str(c, OidIsValid(n->constraint) ?
-					get_constraint_name(n->constraint) : NULL);
-			put_target_list(c, n->onConflictSet, target_relation(query));
-			NODE(onConflictWhere);
-			INT(exclRelIndex);
-			NODE(exclRelTlist);
-#if PG_VERSION_NUM >= 190000
-			INT(lockStrength);
-#endif
-			END_CASE
-
-			NODE_CASE(MergeAction, FW_MERGEACTION)
-			const Query *query = outer_query(c, 0);
-			Oid			target;
-			ListCell   *lc;
-
-			if (!query)
-				break;
-			target = target_relation(query);
-#if PG_VERSION_NUM >= 170000
-			INT(matchKind);
-#else
-			INT(matched);
-#endif
-			INT(commandType);
-			INT(override);
-			NODE(qual);
-			put_target_list(c, n->targetList,
-							n->commandType == CMD_INSERT ||
-							n->commandType == CMD_UPDATE ? target : InvalidOid);
-			put_int(c, list_length(n->updateColnos));
-			foreach(lc, n->updateColnos)
-				put_str(c, get_attname(target, lfirst_int(lc), true));
-			END_CASE
-
 			NODE_CASE(SetOperationStmt, FW_SETOPERATION)
 			INT(op);
 			INT(all);
@@ -991,254 +1332,18 @@ put_node(Walker *c, const void *node)
 			COLLS(funccolcollations);
 			END_CASE
 
-			NODE_CASE(Param, FW_PARAM)
-			INT(paramkind);
-			/* which of the client's values goes where is up to the client */
-			if (n->paramkind != PARAM_EXTERN)
-				INT(paramid);
-			TYPE(paramtype);
-			INT(paramtypmod);
-			COLL(paramcollid);
-			END_CASE
+		default:
+			return false;
+	}
+	return true;
+}
 
-			NODE_CASE(Aggref, FW_AGGREF)
-			FUNC(aggfnoid);
-			TYPE(aggtype);
-			COLL(aggcollid);
-			COLL(inputcollid);
-			TYPES(aggargtypes);
-			NODE(aggdirectargs);
-			NODE(args);
-			NODE(aggorder);
-			NODE(aggdistinct);
-			NODE(aggfilter);
-			INT(aggstar);
-			INT(aggvariadic);
-			INT(aggkind);
-			INT(agglevelsup);
-			END_CASE
-
-			NODE_CASE(GroupingFunc, FW_GROUPINGFUNC)
-			NODE(args);
-			NODE(refs);
-			INT(agglevelsup);
-			END_CASE
-
-			NODE_CASE(WindowFunc, FW_WINDOWFUNC)
-			FUNC(winfnoid);
-			TYPE(wintype);
-			COLL(wincollid);
-			COLL(inputcollid);
-			NODE(args);
-			NODE(aggfilter);
-			INT(winref);
-			INT(winstar);
-			INT(winagg);
-#if PG_VERSION_NUM >= 170000
-			NODE(runCondition);
-#endif
-#if PG_VERSION_NUM >= 190000
-			INT(ignore_nulls);
-#endif
-			END_CASE
-
-#if PG_VERSION_NUM >= 170000
-			NODE_CASE(WindowFuncRunCondition, FW_RUNCONDITION)
-			OPER(opno);
-			COLL(inputcollid);
-			INT(wfunc_left);
-			NODE(arg);
-			END_CASE
-
-			NODE_CASE(MergeSupportFunc, FW_MERGESUPPORT)
-			TYPE(msftype);
-			COLL(msfcollid);
-			END_CASE
-#endif
-
-			NODE_CASE(SubscriptingRef, FW_SUBSCRIPTING)
-			TYPE(refcontainertype);
-			TYPE(refelemtype);
-			TYPE(refrestype);
-			INT(reftypmod);
-			COLL(refcollid);
-			NODE(refupperindexpr);
-			NODE(reflowerindexpr);
-			NODE(refexpr);
-			NODE(refassgnexpr);
-			END_CASE
-
-			NODE_CASE(FuncExpr, FW_FUNCEXPR)
-			FUNC(funcid);
-			TYPE(funcresulttype);
-			INT(funcretset);
-			INT(funcvariadic);
-			COLL(funccollid);
-			COLL(inputcollid);
-			NODE(args);
-			END_CASE
-
-			NODE_CASE(NamedArgExpr, FW_NAMEDARG)
-			NODE(arg);
-			STR(name);
-			INT(argnumber);
-			END_CASE
-
-		case T_OpExpr:
-		case T_DistinctExpr:
-		case T_NullIfExpr:
-			{
-				const OpExpr *n = node;
-
-				put_tag(c, nodeTag(node) == T_OpExpr ? FW_OPEXPR :
-						nodeTag(node) == T_DistinctExpr ? FW_DISTINCTEXPR :
-						FW_NULLIFEXPR);
-				OPER(opno);
-				TYPE(opresulttype);
-				INT(opretset);
-				COLL(opcollid);
-				COLL(inputcollid);
-				NODE(args);
-				break;
-			}
-
-			NODE_CASE(ScalarArrayOpExpr, FW_SCALARARRAYOP)
-			OPER(opno);
-			INT(useOr);
-			COLL(inputcollid);
-			put_node(c, linitial(n->args));
-			if (!put_collapsed_array(c, lsecond(n->args)))
-				put_node(c, lsecond(n->args));
-			END_CASE
-
-			NODE_CASE(SubLink, FW_SUBLINK)
-			INT(subLinkType);
-			INT(subLinkId);
-			NODE(testexpr);
-			NODE(subselect);
-			END_CASE
-
-			NODE_CASE(FieldSelect, FW_FIELDSELECT)
-			NODE(arg);
-			put_field(c, exprType((const Node *) n->arg), n->fieldnum);
-			TYPE(resulttype);
-			INT(resulttypmod);
-			COLL(resultcollid);
-			END_CASE
-
-			NODE_CASE(FieldStore, FW_FIELDSTORE)
-			ListCell   *lc;
-
-			NODE(arg);
-			NODE(newvals);
-			put_int(c, list_length(n->fieldnums));
-			foreach(lc, n->fieldnums)
-				put_field(c, n->resulttype, lfirst_int(lc));
-			TYPE(resulttype);
-			END_CASE
-
-			NODE_CASE(RelabelType, FW_RELABEL)
-			NODE(arg);
-			TYPE(resulttype);
-			INT(resulttypmod);
-			COLL(resultcollid);
-			END_CASE
-
-			NODE_CASE(CoerceViaIO, FW_COERCEVIAIO)
-			NODE(arg);
-			TYPE(resulttype);
-			COLL(resultcollid);
-			if (is_reg_type(getBaseType(n->resulttype)))
-				c->sensitive = true;
-			END_CASE
-
-			NODE_CASE(ArrayCoerceExpr, FW_ARRAYCOERCE)
-			NODE(arg);
-			NODE(elemexpr);
-			TYPE(resulttype);
-			INT(resulttypmod);
-			COLL(resultcollid);
-			END_CASE
-
-			NODE_CASE(ConvertRowtypeExpr, FW_CONVERTROWTYPE)
-			NODE(arg);
-			TYPE(resulttype);
-			END_CASE
-
-			NODE_CASE(CollateExpr, FW_COLLATE)
-			NODE(arg);
-			COLL(collOid);
-			END_CASE
-
-			NODE_CASE(CaseExpr, FW_CASE)
-			TYPE(casetype);
-			COLL(casecollid);
-			NODE(arg);
-			NODE(args);
-			NODE(defresult);
-			END_CASE
-
-			NODE_CASE(CaseWhen, FW_CASEWHEN)
-			NODE(expr);
-			NODE(result);
-			END_CASE
-
-			NODE_CASE(CaseTestExpr, FW_CASETEST)
-			TYPE(typeId);
-			INT(typeMod);
-			COLL(collation);
-			END_CASE
-
-			NODE_CASE(ArrayExpr, FW_ARRAY)
-			TYPE(array_typeid);
-			COLL(array_collid);
-			TYPE(element_typeid);
-			NODE(elements);
-			INT(multidims);
-			END_CASE
-
-			NODE_CASE(RowExpr, FW_ROW)
-			NODE(args);
-			TYPE(row_typeid);
-			NODE(colnames);
-			END_CASE
-
-			NODE_CASE(RowCompareExpr, FW_ROWCOMPARE)
-			ListCell   *lc;
-
-#if PG_VERSION_NUM >= 180000
-			INT(cmptype);
-#else
-			INT(rctype);
-#endif
-			put_int(c, list_length(n->opnos));
-			foreach(lc, n->opnos)
-				put_operator(c, lfirst_oid(lc));
-			COLLS(inputcollids);
-			NODE(largs);
-			NODE(rargs);
-			END_CASE
-
-			NODE_CASE(CoalesceExpr, FW_COALESCE)
-			TYPE(coalescetype);
-			COLL(coalescecollid);
-			NODE(args);
-			END_CASE
-
-			NODE_CASE(MinMaxExpr, FW_MINMAX)
-			TYPE(minmaxtype);
-			COLL(minmaxcollid);
-			COLL(inputcollid);
-			INT(op);
-			NODE(args);
-			END_CASE
-
-			NODE_CASE(SQLValueFunction, FW_SQLVALUE)
-			INT(op);
-			TYPE(type);
-			INT(typmod);
-			END_CASE
-
+/* XML and the SQL/JSON constructors. */
+static bool
+put_json_node(Walker *c, const void *node)
+{
+	switch (nodeTag(node))
+	{
 			NODE_CASE(XmlExpr, FW_XML)
 			INT(op);
 			STR(name);
@@ -1252,7 +1357,6 @@ put_node(Walker *c, const void *node)
 			INT(indent);
 #endif
 			END_CASE
-
 #if PG_VERSION_NUM >= 160000
 			NODE_CASE(JsonFormat, FW_JSONFORMAT)
 			INT(format_type);
@@ -1295,6 +1399,18 @@ put_node(Walker *c, const void *node)
 			END_CASE
 #endif
 
+		default:
+			return false;
+	}
+	return true;
+}
+
+/* SQL/JSON query functions and JSON_TABLE. */
+static bool
+put_json_query_node(Walker *c, const void *node)
+{
+	switch (nodeTag(node))
+	{
 #if PG_VERSION_NUM >= 170000
 			NODE_CASE(JsonBehavior, FW_JSONBEHAVIOR)
 			INT(btype);
@@ -1337,61 +1453,93 @@ put_node(Walker *c, const void *node)
 			END_CASE
 #endif
 
-			NODE_CASE(NullTest, FW_NULLTEST)
-			NODE(arg);
-			INT(nulltesttype);
-			INT(argisrow);
+		default:
+			return false;
+	}
+	return true;
+}
+
+typedef bool (*PutGroup) (Walker *c, const void *node);
+
+/* Each handles the node types it knows, most frequent groups first. */
+static const PutGroup put_groups[] = {
+	put_call_node,
+	put_operator_node,
+	put_cast_node,
+	put_test_node,
+	put_value_node,
+	put_jointree_node,
+	put_clause_node,
+	put_with_node,
+	put_json_node,
+	put_json_query_node
+};
+
+static void
+put_node(Walker *c, const void *node)
+{
+	check_stack_depth();
+
+	if (c->unsupported)
+		return;
+	if (node == NULL)
+	{
+		put_tag(c, FW_NULL);
+		return;
+	}
+
+	switch (nodeTag(node))
+	{
+		case T_List:
+			{
+				ListCell   *lc;
+
+				put_tag(c, FW_LIST);
+				put_int(c, list_length(node));
+				foreach(lc, (const List *) node)
+					put_node(c, lfirst(lc));
+				break;
+			}
+
+		case T_IntList:
+			{
+				ListCell   *lc;
+
+				put_tag(c, FW_INTLIST);
+				put_int(c, list_length(node));
+				foreach(lc, (const List *) node)
+					put_int(c, lfirst_int(lc));
+				break;
+			}
+
+			NODE_CASE(String, FW_STRING)
+			STR(sval);
 			END_CASE
 
-			NODE_CASE(BooleanTest, FW_BOOLEANTEST)
-			NODE(arg);
-			INT(booltesttype);
-			END_CASE
+		case T_Query:
+			put_query(c, node);
+			break;
 
-			NODE_CASE(CoerceToDomain, FW_COERCETODOMAIN)
-			NODE(arg);
-			TYPE(resulttype);
-			INT(resulttypmod);
-			COLL(resultcollid);
-			END_CASE
+		case T_RangeTblEntry:
+			put_range_table_entry(c, node);
+			break;
 
-			NODE_CASE(CoerceToDomainValue, FW_COERCETODOMAINVALUE)
-			TYPE(typeId);
-			INT(typeMod);
-			COLL(collation);
-			END_CASE
+		case T_Var:
+			put_var(c, node);
+			break;
 
-			NODE_CASE(SetToDefault, FW_SETTODEFAULT)
-			TYPE(typeId);
-			INT(typeMod);
-			COLL(collation);
-			END_CASE
+		case T_Const:
+			put_const(c, node);
+			break;
 
-			NODE_CASE(CurrentOfExpr, FW_CURRENTOF)
-			INT(cvarno);
-			INT(cursor_param);
-			END_CASE
-
-			NODE_CASE(NextValueExpr, FW_NEXTVALUE)
-			REL(seqid);
-			TYPE(typeId);
-			END_CASE
-
-			NODE_CASE(InferenceElem, FW_INFERENCEELEM)
-			NODE(expr);
-			COLL(infercollid);
-			put_opclass(c, n->inferopclass);
-			END_CASE
-
-#if PG_VERSION_NUM >= 180000
-			NODE_CASE(ReturningExpr, FW_RETURNING)
-			INT(retlevelsup);
-			INT(retold);
-			NODE(retexpr);
-			END_CASE
-#endif
+		case T_BoolExpr:
+			put_bool_expr(c, node);
+			break;
 
 		default:
+			for (int i = 0; i < lengthof(put_groups); i++)
+				if (put_groups[i] (c, node))
+					return;
 			c->unsupported = true;
 			ereport(LOG,
 					(errmsg("sql_firewall cannot fingerprint node type %d",
@@ -1552,6 +1700,56 @@ put_inner_query(Walker *c, const Node *inner, bool *unsupported)
 	return true;
 }
 
+/* Drivers make up savepoint names, so leave them out. */
+static bool
+put_savepoint(Walker *c, const TransactionStmt *stmt)
+{
+	TransactionStmtKind kind = stmt->kind;
+
+	if (kind != TRANS_STMT_SAVEPOINT && kind != TRANS_STMT_RELEASE &&
+		kind != TRANS_STMT_ROLLBACK_TO)
+		return false;
+	put_str(c, "savepoint");
+	put_int(c, kind == TRANS_STMT_SAVEPOINT ? 1 :
+			kind == TRANS_STMT_RELEASE ? 2 : 3);
+	return true;
+}
+
+/* SET application_name matches whatever the value. */
+static bool
+put_application_name(Walker *c, const VariableSetStmt *stmt)
+{
+	if (stmt->kind != VAR_SET_VALUE ||
+		pg_strcasecmp(stmt->name, "application_name") != 0)
+		return false;
+	put_str(c, "set application_name");
+	put_int(c, stmt->is_local);
+	return true;
+}
+
+/* Where CREATE TABLE AS and SELECT INTO put their result. */
+static void
+put_into(Walker *c, const CreateTableAsStmt *stmt)
+{
+	const IntoClause *into = stmt->into;
+	ListCell   *lc;
+
+	put_int(c, stmt->objtype == OBJECT_MATVIEW);
+	put_int(c, stmt->is_select_into);
+	put_int(c, stmt->if_not_exists);
+	put_str(c, into->rel->schemaname);
+	put_str(c, into->rel->relname);
+	put_int(c, into->rel->relpersistence);
+	put_int(c, list_length(into->colNames));
+	foreach(lc, into->colNames)
+		put_str(c, strVal(lfirst(lc)));
+	put_str(c, into->accessMethod);
+	put_options(c, into->options);
+	put_int(c, into->onCommit);
+	put_str(c, into->tableSpaceName);
+	put_int(c, into->skipData);
+}
+
 /*
  * Fingerprint a utility statement.  Most are matched by their tokens, so that
  * only whitespace, comments and the case of unquoted words don't matter.
@@ -1570,67 +1768,31 @@ fw_fingerprint_utility(const Node *stmt, const char *statement, uint8 *digest)
 			nodeTag(stmt) == T_DeclareCursorStmt ? 2 :
 			nodeTag(stmt) == T_CreateTableAsStmt ? 3 : 0);
 
-	if (IsA(stmt, TransactionStmt))
+	switch (nodeTag(stmt))
 	{
-		TransactionStmtKind kind = ((const TransactionStmt *) stmt)->kind;
-
-		/* drivers make up savepoint names */
-		if (kind == TRANS_STMT_SAVEPOINT || kind == TRANS_STMT_RELEASE ||
-			kind == TRANS_STMT_ROLLBACK_TO)
-		{
-			put_str(&c, "savepoint");
-			put_int(&c, kind == TRANS_STMT_SAVEPOINT ? 1 :
-					kind == TRANS_STMT_RELEASE ? 2 : 3);
-			done = true;
-		}
-	}
-	else if (IsA(stmt, VariableSetStmt))
-	{
-		const VariableSetStmt *set = (const VariableSetStmt *) stmt;
-
-		if (set->kind == VAR_SET_VALUE &&
-			pg_strcasecmp(set->name, "application_name") == 0)
-		{
-			put_str(&c, "set application_name");
-			put_int(&c, set->is_local);
-			done = true;
-		}
-	}
-	else if (IsA(stmt, ExplainStmt))
-	{
-		const ExplainStmt *explain = (const ExplainStmt *) stmt;
-
-		put_options(&c, explain->options);
-		done = put_inner_query(&c, explain->query, &unsupported);
-	}
-	else if (IsA(stmt, DeclareCursorStmt))
-	{
-		const DeclareCursorStmt *declare = (const DeclareCursorStmt *) stmt;
-
-		put_int(&c, declare->options);
-		done = put_inner_query(&c, declare->query, &unsupported);
-	}
-	else if (IsA(stmt, CreateTableAsStmt))
-	{
-		const CreateTableAsStmt *ctas = (const CreateTableAsStmt *) stmt;
-		const IntoClause *into = ctas->into;
-		ListCell   *lc;
-
-		put_int(&c, ctas->objtype == OBJECT_MATVIEW);
-		put_int(&c, ctas->is_select_into);
-		put_int(&c, ctas->if_not_exists);
-		put_str(&c, into->rel->schemaname);
-		put_str(&c, into->rel->relname);
-		put_int(&c, into->rel->relpersistence);
-		put_int(&c, list_length(into->colNames));
-		foreach(lc, into->colNames)
-			put_str(&c, strVal(lfirst(lc)));
-		put_str(&c, into->accessMethod);
-		put_options(&c, into->options);
-		put_int(&c, into->onCommit);
-		put_str(&c, into->tableSpaceName);
-		put_int(&c, into->skipData);
-		done = put_inner_query(&c, ctas->query, &unsupported);
+		case T_TransactionStmt:
+			done = put_savepoint(&c, (const TransactionStmt *) stmt);
+			break;
+		case T_VariableSetStmt:
+			done = put_application_name(&c, (const VariableSetStmt *) stmt);
+			break;
+		case T_ExplainStmt:
+			put_options(&c, ((const ExplainStmt *) stmt)->options);
+			done = put_inner_query(&c, ((const ExplainStmt *) stmt)->query,
+								   &unsupported);
+			break;
+		case T_DeclareCursorStmt:
+			put_int(&c, ((const DeclareCursorStmt *) stmt)->options);
+			done = put_inner_query(&c, ((const DeclareCursorStmt *) stmt)->query,
+								   &unsupported);
+			break;
+		case T_CreateTableAsStmt:
+			put_into(&c, (const CreateTableAsStmt *) stmt);
+			done = put_inner_query(&c, ((const CreateTableAsStmt *) stmt)->query,
+								   &unsupported);
+			break;
+		default:
+			break;
 	}
 
 	if (unsupported)
