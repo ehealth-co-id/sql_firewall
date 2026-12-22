@@ -1,7 +1,24 @@
 # Design: a security fingerprint for sql_firewall
 
-Status: proposed, not implemented. Written 2026-12-22 against commit 3489b33.
-To pick up the work, start with [HANDOVER.md](HANDOVER.md).
+Status: implemented, with the differences listed below. Written 2026-12-22 against commit 3489b33.
+The current design is in [DESIGN.md](DESIGN.md).
+
+## As implemented
+
+The text below is the design as proposed. The code differs as follows.
+
+- Rules are keyed by database **name** and role **name**, not OIDs.
+- Objects are always identified by name; there is no `object_identity`
+  option.
+- The SQL interface is still version 1.0, which had not been released.
+  `sql_firewall_add_rule()` was removed; rules are replicated through WAL.
+- A change of `sensitive_functions` does not discard the rules. Only the
+  statements it affects get a different digest.
+- The number of an external parameter (`$1`) is not encoded.
+- In utility statements, the `search_path` setting is part of the digest, and
+  the value of `SET application_name` is not.
+- The core `queryid` is not stored.
+- Explaining a rejection is not implemented.
 
 ## Summary
 

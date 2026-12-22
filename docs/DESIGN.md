@@ -1,0 +1,168 @@
+# sql_firewall design
+
+How the extension works, why, and what is not built yet. User documentation is
+in [README.sql_firewall](../README.sql_firewall). The reasoning behind the
+fingerprint is in [fingerprint-design.md](fingerprint-design.md).
+
+## Layers
+
+| Layer | Question it answers | State |
+|---|---|---|
+| Learned rules | Has this role run a statement like this before? | built |
+| Function deny list | Is this function off limits, whatever the rules say? | built |
+| Object policy | Is this table, column or schema off limits? | proposed, prototype only |
+| Client address | May this user connect from here? | not planned; `pg_hba.conf` does this |
+
+## Code map
+
+| File | Role |
+|---|---|
+| `sql_firewall.c` | hooks, settings and the decision |
+| `fingerprint.c` | canonical encoding of a query tree, and its SHA-256 |
+| `plancarry.c` | carries the digest on a `PlannedStmt` |
+| `normalize.c` | display text; drives the core scanner |
+| `store.c` | rules in shared memory and the file format |
+| `wal.c` | the one path that changes approved rules, and replay |
+| `deny.c` | function deny list |
+| `functions.c`, `sql_firewall--1.0.sql` | SQL interface |
+| `fingerprint_fields.txt`, `test/check_fields.pl` | fail the build on an unreviewed node field |
+
+## Deciding about a statement
+
+```
+planner_hook           encode the Query, hash it, attach the digest to the plan
+ExecutorStart_hook     read the digest, look the rule up, allow, warn or block
+ProcessUtility_hook    the same for utility statements
+after the statement    learn it, or keep it as pending
+```
+
+- The digest is computed **before** planning, which modifies the `Query`.
+- The decision is made at execution, because a cached plan skips the planner and
+  the role or mode may have changed since.
+- A statement with a node type the walker does not know has no digest. It is
+  never allowed by a rule.
+- A statement is learned only after PostgreSQL has accepted it, so one that
+  fails the privilege check leaves no rule.
+- The client is told only "Prohibited SQL statement". The role, database,
+  reason, text with constants removed, and the call that approves it go to the
+  server log.
+- Parallel workers are exempt; the leader's plan was checked.
+
+On 15 to 18 the digest travels in `PlannedStmt.invalItems`, which is a
+workaround; on 19 it uses `extension_state`. Changing the mode or the
+sensitive-function list resets the plan cache, so that no plan without a digest
+survives.
+
+## Rules and storage
+
+A rule is identified by database name, role name, statement kind and digest.
+It is approved or pending.
+
+- Approved rules are in shared memory, in `$PGDATA/sql_firewall/rules` and in
+  WAL. Pending rules (at most 500) and call counts are in memory only.
+- One function changes the approved set, under one lock: build the new set,
+  write and fsync a temporary file, log the whole set as one WAL record, flush,
+  rename, then update shared memory.
+- `DELAY_CHKPT_START` is held from the record to the rename. Without it a
+  checkpoint can complete in between, and a crash then loses the change.
+- Logging the whole set keeps replay simple: the last record wins, and a later
+  change repairs an earlier failed file write. Replay never raises an error.
+- The file carries the fingerprint version, the PostgreSQL major version and a
+  checksum. One that cannot be used is renamed to `rules.bad`.
+- Queries take only the shared lock.
+
+The resource manager uses ID 128, which is reserved for experiments. A standby
+or a recovering server without the library stops at the first such record.
+
+## Function deny list
+
+`sql_firewall.denied_functions` needs two hooks. `object_access_hook` alone
+misses trigger functions, event trigger functions and inlined SQL functions;
+`fmgr_hook` alone misses built-ins. Asking for `fmgr_hook` also stops inlining,
+and changing the list resets the plan cache for plans that already inlined a
+listed function.
+
+It applies in every mode but `disabled`, including `learning`, and can be set
+per role or database.
+
+## Tests
+
+```sh
+test/in-container.sh 18    # one version
+test/all.sh                # 15 to 19, in parallel
+test/bench.sh 18           # enforcing against disabled, many clients
+```
+
+`ENGINE=docker` uses Docker. `ENGINE` can also be the path of `wslc.exe`, but no
+run with it has finished yet.
+
+## Known limits
+
+- Parameter values are never checked.
+- A user function that passes its argument to a sensitive function hides it.
+- The check happens after planning, which can run `IMMUTABLE` functions.
+- `BEGIN ATOMIC` bodies are checked only as part of the calling statement.
+- Fast-path calls and `CREATE EXTENSION` scripts need no rule. The deny list
+  does cover fast-path calls.
+- Rules are tied to one PostgreSQL major version.
+
+## Open items
+
+- Reserve a resource manager ID on the PostgreSQL wiki before release.
+- Overhead: the target is under 5% on `pgbench -S`. It has not been confirmed
+  on the finished code with many clients.
+- Explaining a rejection (the nearest rule) is not built.
+- Not verified: the 15 to 18 digest carrier next to other planner hooks, such as
+  `pg_hint_plan` or Citus.
+
+## Proposed: object policy
+
+Tables, columns and schemas a user may never touch, even with a learned rule.
+None of it is in the extension. A prototype is in `prototype/policy/`; its 31
+checks passed on 15 to 19, two of them recording known gaps.
+
+Objects get a tag and roles list the tags they are denied, both as security
+labels:
+
+```sql
+SECURITY LABEL FOR sql_firewall ON TABLE secrets IS 'secret';
+SECURITY LABEL FOR sql_firewall ON COLUMN orders.card IS 'secret';
+SECURITY LABEL FOR sql_firewall ON ROLE app IS 'deny=secret';
+```
+
+Labels bring transactions, crash safety, replication, `pg_dump` support and
+rename tracking without storage code of our own. Only superusers may set them.
+
+Checks would go in `ExecutorCheckPerms_hook` (tables and columns, including
+through views and `COPY`) and `object_access_hook` (`TRUNCATE`, `DROP`). Access
+is blocked if the session user **or** the current user is denied, so neither
+`SET ROLE` nor `SECURITY DEFINER` gets around it. Modes behave as for the deny
+list.
+
+It is worth building only where it does more than PostgreSQL itself: unlike
+`GRANT` it applies through views and `SECURITY DEFINER`, applies to superusers
+and has a permissive mode. For "only this user's rows", use row-level security.
+
+Before it can ship:
+
+- Roles should inherit the restrictions of roles they belong to. The prototype
+  does not, so an unlabelled login role is unrestricted.
+- Close the DDL gap: in the prototype a labelled superuser can still run
+  `ALTER TABLE ... DROP COLUMN` and `CREATE INDEX`. Review `LOCK`, `COMMENT`,
+  triggers, rules and policies too.
+- Speed: the prototype cost 8 to 11% on `pgbench -S` in short runs. Skip lookups
+  when no `deny=` list applies, then read the role's label once per statement.
+  Caching labels is risky, because a label change sends no invalidation.
+- Deny lists only; allow lists would duplicate `GRANT`.
+- Function tags cannot simply reuse the deny list's hooks: `needs_fmgr_hook`
+  runs inside function lookup, where reading labels is risky. Prototype first.
+
+Traps:
+
+- `pg_dump` omits labels on built-in functions.
+- Label every overload of a function.
+- Dropping and recreating a table loses its label; schema labels are safer.
+- `ExecutorCheckPerms_hook` has different arguments on 15.
+- Not verified: `pg_upgrade`, labels on a standby, column tags on partitions
+  queried directly, inheritance children, logical replication, and coexistence
+  with `sepgsql` or `pgaudit`.
