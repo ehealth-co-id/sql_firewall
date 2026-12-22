@@ -19,30 +19,47 @@ sql_firewall can take one of four modes specified in
 sql_firewall.firewall parameter: "learning", "enforcing",
 "permissive" and "disabled".
 
-In the "learning" mode, sql_firewall collects pairs of "userid" and
-"queryid" associated with the executed queries. "queryid" is
-calculated based on a parse tree, similar to pg_stat_statements.
+In the "learning" mode, sql_firewall records a rule for each statement
+that is run. A rule is identified by the user, the database and the
+query ID that PostgreSQL computes from the parse tree. On PostgreSQL 16
+and later the OIDs of the referenced relations are part of the rule as
+well. Utility statements are identified by their exact text.
 
-In the "enforcing" mode, sql_firewall checks whether queries are in
-the list of collected pairs of "userid" and "queryid", the firewall
-rules. When a query not in the firewall rules comes in, sql_firewall
-produces an error with the message to prevent execution.
+In the "enforcing" mode, a statement without a rule fails with an error
+before it is executed. Statements run inside functions are checked too.
 
-In the "permissive" mode, sql_firewall checks queries as well, but
-allows to execute even not in the firewall rules. And produces
-warnings if the queries are not in the rules.
+In the "permissive" mode, such a statement runs, with a warning.
+
+In the "disabled" mode, nothing is checked.
 
 
 Compatibility
 -------------
 
-sql_firewall supports PostgreSQL 9.4.x. Other major versions would be
-supported in the future release.
+sql_firewall supports PostgreSQL 15 to 19.
 
-Exported rule files would not be compatible between different
-PostgreSQL major versions, because queryid is calculated from the
-internal data structure (the Query structure) which is different in
-different major versions.
+Rules have to be learned again after:
+
+* upgrading from sql_firewall 0.8, whose files are not read;
+* a major PostgreSQL upgrade, because query IDs change;
+* dropping and recreating a table or function that a rule refers to,
+  or restoring the database from a dump.
+
+
+Limitations
+-----------
+
+* Constants are not part of a query ID. A rule for
+  "SELECT nextval('a')" also allows "SELECT nextval('b')".
+* The check happens when execution starts, after planning.
+* The body of a SQL function written with BEGIN ATOMIC is not checked
+  separately; the rule for the statement calling it covers it.
+* Function calls made through the fast-path protocol, and statements run
+  by CREATE EXTENSION, are not checked.
+* The query ID must be available. In the "enforcing" mode, statements
+  fail if compute_query_id is off.
+* The text of a rule is kept for display only, and truncated to
+  sql_firewall.query_size bytes.
 
 
 Installation
@@ -50,10 +67,13 @@ Installation
 
 sql_firewall can be built as a PostgreSQL extension.
 
-    $ export PATH=$PGHOME/bin:$PATH
-    $ export USE_PGXS=1
-    $ make
-    $ sudo make install
+    $ make PG_CONFIG=$PGHOME/bin/pg_config
+    $ sudo make install PG_CONFIG=$PGHOME/bin/pg_config
+
+To run the tests in containers with podman (or ENGINE=docker):
+
+    $ make test-containers PG_CONFIG=$PGHOME/bin/pg_config
+    $ test/in-container.sh 18     # one version, no local PostgreSQL needed
 
 
 Configuration
@@ -81,71 +101,74 @@ GUC Parameters
 
 * shared_preload_libraries
 
-  sql_firewall module needs to be loaded in the
-  shared_preload_libraries parameter as following:
+  sql_firewall needs to be loaded in the shared_preload_libraries
+  parameter:
 
      shared_preload_libraries = 'sql_firewall'
-
-   Note for developers
-   -------------------
-
-   pg_stat_statements built with `--enable-cassert' causes assert when
-   queryId already has non-zero value.
-
-   So, to use both pg_stat_statements and sql_firewall at the same
-   time, pg_stat_statements needs to be loaded prior to sql_firewall
-   in the shared_preload_libraries parameter as following.
-
-     shared_preload_libraries = 'pg_stat_statements,sql_firewall'
-
-   Then, sql_firewall can skip queryId calculation if queryId is
-   already set by pg_stat_statements, and avoid the assert.
 
 * sql_firewall.firewall
 
   sql_firewall.firewall is able to take one of the following values:
   'disabled', 'learning', 'permissive' and 'enforcing'.
-  The default value is 'disabled'.
+  The default value is 'disabled'. A change takes effect on reload
+  (pg_ctl reload); no restart is needed.
 
 * sql_firewall.max
 
-  Number of queries the SQL Firewall can learn.
+  Number of rules the SQL Firewall can hold.
   It can take an int value between 100 and INT_MAX.
   The default value is 5000.
   The queries which exceed this value in the "learning" mode would never
   be learned.
 
 
+* sql_firewall.query_size
+
+  Bytes of query text kept for each rule. The default is 1024. Changing
+  it requires a restart.
+
+
 Functions
 ---------
 
+Rules are saved to disk when the server shuts down, on reset, and when
+sql_firewall_save_rules() is called. After a crash, rules learned since
+the last save are lost.
+
 * sql_firewall_reset()
 
-  sql_firewall_reset() clears the firewall rules.
-
-  This function is available only under the disabled mode with
-  superuser privilege.
+  Removes all rules. Superuser only, in the "disabled" mode.
 
 * sql_firewall_stat_reset()
 
-  sql_firewall_reset() clears the counters of warning and error. Only
-  available with superuser privilege.
+  Clears the warning and error counters. Superuser only.
 
-* sql_firewall_export_rule('/path/to/rule.txt')
+* sql_firewall_add_rule(userid, dbid, queryid, relhash, is_utility,
+  query, calls)
 
-  sql_firewall_export_rule() writes the firewall rules in the
-  specified CSV file.
+  Restores one exported rule. Superuser only, in the "disabled" mode.
 
-  This function is available only under the disabled mode with
-  superuser privilege.
+* sql_firewall_save_rules()
 
-* sql_firewall_import_rule('/path/to/rule.txt')
+  Saves the rules now. Superuser only.
 
-  sql_firewall_import_rule() reads the firewall rules from the
-  specified CSV file.
 
-  This function is available only under the disabled mode with
-  superuser privilege.
+Export and import
+-----------------
+
+    COPY (SELECT userid, dbid, queryid, relhash, is_utility, query, calls
+            FROM sql_firewall.sql_firewall_statements)
+      TO '/path/to/rules.csv' (FORMAT csv);
+
+    CREATE TEMP TABLE saved (userid oid, dbid oid, queryid bigint,
+        relhash bigint, is_utility boolean, query text, calls bigint);
+    COPY saved FROM '/path/to/rules.csv' (FORMAT csv);
+    SELECT sql_firewall_add_rule(userid, dbid, queryid, relhash,
+                                 is_utility, query, calls) FROM saved;
+    SELECT sql_firewall_save_rules();
+
+The rules refer to OIDs, so they can only be restored into the same
+database cluster.
 
 
 Views
@@ -153,16 +176,9 @@ Views
 
 * sql_firewall.sql_firewall_statements
 
-  sql_firewall_statements view shows the firewall rules and execution
-  counter for each query.
-
-    postgres=# select * from sql_firewall.sql_firewall_statements;
-     userid |  queryid   |              query              | calls
-    --------+------------+---------------------------------+-------
-         10 | 3294787656 | select * from k1 where uid = ?; |     4
-    (1 row)
-    
-    postgres=#
+  Shows the rules and their call counts, with the columns userid, dbid,
+  queryid, relhash, is_utility, query and calls. Users other than
+  superusers see the query text and IDs of their own rules only.
 
 * sql_firewall.sql_firewall_stat
 
@@ -187,51 +203,14 @@ Views
 Examples
 --------
 
-* Permissive mode
-
-    postgres=# select * from sql_firewall.sql_firewall_statements;
-    WARNING:  Prohibited SQL statement
-     userid |  queryid   |              query              | calls
-    --------+------------+---------------------------------+-------
-         10 | 3294787656 | select * from k1 where uid = 1; |     1
-    (1 row)
-    
-    postgres=# select * from k1 where uid = 1;
-     uid |    uname
-    -----+-------------
-       1 | Park Gyu-ri
-    (1 row)
-    
-    postgres=# select * from k1 where uid = 3;
+    postgres=# select * from k1 where uid = 3;          -- learned
      uid |   uname
     -----+-----------
        3 | Goo Ha-ra
     (1 row)
-    
-    postgres=# select * from k1 where uid = 3 or 1 = 1;
-    WARNING:  Prohibited SQL statement
-     uid |     uname
-    -----+----------------
-       1 | Park Gyu-ri
-       2 | Nicole Jung
-       3 | Goo Ha-ra
-       4 | Han Seung-yeon
-       5 | Kang Ji-young
-    (5 rows)
-  
-    postgres=# 
 
-* Enforcing mode
-
-    postgres=# select * from k1 where uid = 3;
-     uid |   uname
-    -----+-----------
-       3 | Goo Ha-ra
-    (1 row)
-    
-    postgres=# select * from k1 where uid = 3 or 1 = 1;
+    postgres=# select * from k1 where uid = 3 or 1 = 1; -- enforcing
     ERROR:  Prohibited SQL statement
-    postgres=# 
 
 
 Authors

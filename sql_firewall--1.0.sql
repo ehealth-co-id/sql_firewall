@@ -1,4 +1,4 @@
-/* contrib/sql_firewall/sql_firewall--0.8.sql */
+/* sql_firewall--1.0.sql */
 
 -- complain if script is sourced in psql, rather than via CREATE EXTENSION
 \echo Use "CREATE EXTENSION sql_firewall" to load this file. \quit
@@ -13,12 +13,15 @@ LANGUAGE C;
 
 CREATE FUNCTION sql_firewall_statements(IN showtext boolean,
     OUT userid oid,
+    OUT dbid oid,
     OUT queryid bigint,
+    OUT relhash bigint,
+    OUT is_utility boolean,
     OUT query text,
-    OUT calls int8
+    OUT calls bigint
 )
 RETURNS SETOF record
-AS 'MODULE_PATHNAME', 'sql_firewall_statements'
+AS 'MODULE_PATHNAME'
 LANGUAGE C STRICT VOLATILE;
 
 CREATE FUNCTION sql_firewall_stat_warning_count()
@@ -48,19 +51,20 @@ CREATE VIEW sql_firewall.sql_firewall_stat AS
 
 GRANT SELECT ON sql_firewall.sql_firewall_stat TO PUBLIC;
 
--- Export/import firewall rules to/from the file.
-CREATE FUNCTION sql_firewall_export_rule(text)
+-- Restore exported rules.  See README for the COPY based export and import.
+CREATE FUNCTION sql_firewall_add_rule(userid oid, dbid oid, queryid bigint,
+    relhash bigint, is_utility boolean, query text, calls bigint)
 RETURNS boolean
 AS 'MODULE_PATHNAME'
-LANGUAGE C;
+LANGUAGE C STRICT;
 
-CREATE FUNCTION sql_firewall_import_rule(text)
-RETURNS boolean
+CREATE FUNCTION sql_firewall_save_rules()
+RETURNS void
 AS 'MODULE_PATHNAME'
 LANGUAGE C;
 
 -- Don't want this to be available to non-superusers.
 REVOKE ALL ON FUNCTION sql_firewall_reset() FROM PUBLIC;
 REVOKE ALL ON FUNCTION sql_firewall_stat_reset() FROM PUBLIC;
-REVOKE ALL ON FUNCTION sql_firewall_export_rule(text) FROM PUBLIC;
-REVOKE ALL ON FUNCTION sql_firewall_import_rule(text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION sql_firewall_add_rule(oid, oid, bigint, bigint, boolean, text, bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION sql_firewall_save_rules() FROM PUBLIC;

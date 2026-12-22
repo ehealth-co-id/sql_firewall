@@ -1,3 +1,15 @@
+2026-12-21 Ibrohim Kholilul Islam
+
+	* Version 1.0
+	* Port to PostgreSQL 15 to 19; drop 9.4.
+	* Use the core query ID instead of a private copy of query jumbling.
+	  JumbleQuery() is no longer exported.
+	* Check statements before they run.
+	* Add the database and, on 16+, the referenced relations to rules.
+	* Replace export_rule()/import_rule() with add_rule() and COPY.
+	* Allow changing sql_firewall.firewall with a reload.
+	* Add tests.
+
 2015-09-23 Satoshi Nagayasu <snaga@uptime.jp>
 
 	* Version 0.8.1
