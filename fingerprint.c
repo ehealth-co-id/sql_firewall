@@ -23,6 +23,7 @@
 #include "catalog/pg_operator.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
+#include "common/hashfn.h"
 #include "commands/defrem.h"
 #include "common/cryptohash.h"
 #include "common/sha2.h"
@@ -36,6 +37,7 @@
 #include "parser/parsetree.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
+#include "utils/memutils.h"
 #include "utils/syscache.h"
 #include "utils/varlena.h"
 
@@ -1398,6 +1400,77 @@ put_node(Walker *c, const void *node)
 }
 
 /*
+ * sql_firewall.sensitive_functions as a list, parsed again only when the
+ * setting changes.
+ */
+static List *
+sensitive_names(void)
+{
+	static char *parsed_from = NULL;
+	static char *buffer = NULL;
+	static List *names = NIL;
+	MemoryContext old;
+
+	if (parsed_from && strcmp(parsed_from, fw_sensitive_functions) == 0)
+		return names;
+
+	old = MemoryContextSwitchTo(TopMemoryContext);
+	if (parsed_from)
+	{
+		pfree(parsed_from);
+		pfree(buffer);
+		list_free(names);
+		parsed_from = NULL;
+		names = NIL;
+	}
+	/* the check hook has already accepted the syntax */
+	buffer = pstrdup(fw_sensitive_functions);
+	(void) SplitIdentifierString(buffer, ',', &names);
+	parsed_from = pstrdup(fw_sensitive_functions);
+	MemoryContextSwitchTo(old);
+
+	return names;
+}
+
+/*
+ * SHA-256 of an encoding, remembering recent ones: setting up the hash costs
+ * more than walking a small query.  A hit needs the whole encoding to match.
+ */
+static void
+digest_of(const char *data, int len, uint8 *digest)
+{
+#define CACHE_SLOTS		64
+#define CACHE_MAX_LEN	4096
+	static struct
+	{
+		char	   *data;
+		int			len;
+		uint8		digest[FW_DIGEST_LEN];
+	}			cache[CACHE_SLOTS];
+	int			slot = hash_bytes((const unsigned char *) data, len) % CACHE_SLOTS;
+	char	   *copy;
+
+	if (cache[slot].data && cache[slot].len == len &&
+		memcmp(cache[slot].data, data, len) == 0)
+	{
+		memcpy(digest, cache[slot].digest, FW_DIGEST_LEN);
+		return;
+	}
+
+	fw_sha256(data, len, digest);
+
+	if (len > CACHE_MAX_LEN)
+		return;
+	copy = MemoryContextAlloc(TopMemoryContext, len);
+	memcpy(copy, data, len);
+	if (cache[slot].data)
+		pfree(cache[slot].data);
+	cache[slot].data = copy;
+	cache[slot].len = len;
+	memcpy(cache[slot].digest, digest, FW_DIGEST_LEN);
+}
+
+/*
  * Fingerprint a query.  Returns false if it holds something the walker does not
  * understand.  The caller decides what that means.
  */
@@ -1405,11 +1478,8 @@ bool
 fw_fingerprint_query(const Query *query, uint8 *digest)
 {
 	Walker		c = {0};
-	char	   *names = pstrdup(fw_sensitive_functions);
 
-	if (!SplitIdentifierString(names, ',', &c.sensitive_names))
-		return false;
-
+	c.sensitive_names = sensitive_names();
 	c.out = makeStringInfo();
 	put_node(&c, query);
 
@@ -1424,7 +1494,7 @@ fw_fingerprint_query(const Query *query, uint8 *digest)
 	if (c.unsupported)
 		return false;
 
-	fw_sha256(c.out->data, c.out->len, digest);
+	digest_of(c.out->data, c.out->len, digest);
 	return true;
 }
 
