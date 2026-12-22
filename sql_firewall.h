@@ -144,6 +144,7 @@ extern void fw_violation(const char *message, const char *detail_log);
 extern void fw_deny_init(void);
 
 /* normalize.c */
+extern bool fw_is_generated_temp_name(const char *name);
 extern char *fw_normalize(const char *query);
 extern void fw_put_tokens(StringInfo out, const char *query);
 

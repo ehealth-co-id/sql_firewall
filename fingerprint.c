@@ -152,19 +152,35 @@ put_namespace(Walker *c, Oid nsp)
 		put_str(c, get_namespace_name(nsp));
 }
 
+/* The name of an object in a schema, with generated temporary names alike. */
+static void
+put_local_name(Walker *c, const char *name, Oid nsp)
+{
+	if (isAnyTempNamespace(nsp) && fw_is_generated_temp_name(name))
+		put_str(c, "pg_temp_N");
+	else
+		put_str(c, name);
+}
+
 static void
 put_relation(Walker *c, Oid relid)
 {
 	char	   *name = OidIsValid(relid) ? get_rel_name(relid) : NULL;
 
-	put_str(c, name);
 	if (name)
 	{
-		put_namespace(c, get_rel_namespace(relid));
+		Oid			nsp = get_rel_namespace(relid);
+
+		put_local_name(c, name, nsp);
+		put_namespace(c, nsp);
 		put_int(c, get_rel_relkind(relid));
 	}
-	else if (OidIsValid(relid))
-		c->unsupported = true;
+	else
+	{
+		put_str(c, NULL);
+		if (OidIsValid(relid))
+			c->unsupported = true;
+	}
 }
 
 static void
@@ -185,7 +201,7 @@ put_type(Walker *c, Oid typid)
 		return;
 	}
 	form = (Form_pg_type) GETSTRUCT(tuple);
-	put_str(c, NameStr(form->typname));
+	put_local_name(c, NameStr(form->typname), form->typnamespace);
 	put_namespace(c, form->typnamespace);
 	ReleaseSysCache(tuple);
 }

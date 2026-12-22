@@ -377,6 +377,22 @@ open_session=$( {
 equals 'plan made while disabled' "$(echo "$open_session" | grep -c 'Prohibited') $(echo "$open_session" | grep -c 'fingerprint')" '1 0'
 
 
+# PostgreSQL's own temporary names differ between sessions and views.
+mode disabled
+make_view='CREATE MATERIALIZED VIEW mv AS SELECT id, v FROM public_data'
+sql -c "$make_view" -c 'CREATE UNIQUE INDEX ON mv (id)' \
+	-c 'CREATE TABLE pg_temp_5 (id int)' -c 'CREATE TABLE pg_temp_6 (id int)' >/dev/null
+refresh='REFRESH MATERIALIZED VIEW CONCURRENTLY mv'
+mode learning
+sql -c "$refresh" -c 'SELECT id FROM pg_temp_5' >/dev/null
+mode enforcing
+allowed 'refresh concurrently: again' -c "$refresh"
+export PGOPTIONS='-c sql_firewall.firewall=disabled'
+sql -c 'DROP MATERIALIZED VIEW mv' -c "$make_view" -c 'CREATE UNIQUE INDEX ON mv (id)' >/dev/null
+unset PGOPTIONS
+allowed 'refresh concurrently: recreated view' -c "$refresh"
+blocked 'a table of your own with such a name is not merged' -c 'SELECT id FROM pg_temp_6'
+
 # The function deny list holds in learning mode too.
 mode disabled
 sql <<'SQL' >/dev/null || exit 1

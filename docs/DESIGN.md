@@ -54,6 +54,10 @@ workaround; on 19 it uses `extension_state`. Changing the mode or the
 sensitive-function list resets the plan cache, so that no plan without a digest
 survives.
 
+`REFRESH MATERIALIZED VIEW CONCURRENTLY` runs statements of its own on tables
+named `pg_temp_<oid>`, in a schema named `pg_temp_<n>`. Both numbers change, so
+such names in a temporary schema are all fingerprinted alike.
+
 ## Rules and storage
 
 A rule is identified by database name, role name, statement kind and digest.
@@ -119,9 +123,6 @@ run with it has finished yet.
 
 ## Open items
 
-- **`REFRESH MATERIALIZED VIEW CONCURRENTLY` fails in `enforcing` mode.** Its
-  internal statements name temporary tables after the session's temporary
-  schema and the view's OID, so learned rules do not match again.
 - Reserve a resource manager ID on the PostgreSQL wiki before release.
 - Overhead: the target is under 5% on `pgbench -S`. It has not been confirmed
   on the finished code with many clients.

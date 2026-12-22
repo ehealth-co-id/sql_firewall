@@ -83,6 +83,49 @@ put_token(StringInfo out, char kind, const char *text)
 }
 
 /*
+ * Is the name a temporary schema or table as PostgreSQL generates them, such as
+ * pg_temp_3 or pg_temp_16416_2?  REFRESH MATERIALIZED VIEW CONCURRENTLY uses
+ * these, and they differ between sessions and views.
+ */
+bool
+fw_is_generated_temp_name(const char *name)
+{
+	const char *p;
+
+	if (strncmp(name, "pg_temp_", 8) != 0)
+		return false;
+	p = name + 8;
+	for (int part = 0; part < 2; part++)
+	{
+		if (!isdigit((unsigned char) *p))
+			return false;
+		while (isdigit((unsigned char) *p))
+			p++;
+		if (*p != '_')
+			break;
+		p++;
+	}
+	return *p == '\0';
+}
+
+/*
+ * A word token, with generated names in a temporary schema made alike.  Only
+ * PostgreSQL can create a schema whose name starts with pg_, so *in_temp says
+ * that the previous word was one.
+ */
+static void
+put_word(StringInfo out, const char *word, bool qualifies, bool *in_temp)
+{
+	bool		generated = fw_is_generated_temp_name(word);
+
+	if (generated && (qualifies || *in_temp))
+		put_token(out, 'w', "pg_temp_N");
+	else
+		put_token(out, 'w', word);
+	*in_temp = generated && qualifies;
+}
+
+/*
  * Append the statement's tokens, literals included.  Whitespace and comments
  * are dropped and unquoted words are folded to lower case.
  */
@@ -93,6 +136,7 @@ fw_put_tokens(StringInfo out, const char *query)
 	core_yy_extra_type extra;
 	core_YYSTYPE value;
 	YYLTYPE		location;
+	bool		in_temp = false;
 
 	scanner = scanner_init(query, &extra, &ScanKeywords, ScanKeywordTokens);
 #if PG_VERSION_NUM < 190000
@@ -116,8 +160,11 @@ fw_put_tokens(StringInfo out, const char *query)
 		else if (s[0] == '"' || s[0] == '$' ||
 				 ((s[0] == 'u' || s[0] == 'U') && s[1] == '&' && s[2] == '"'))
 			put_token(out, 'q', s);
+		else if (strcmp(s, ".") == 0)
+			put_token(out, 'w', s);		/* keeps in_temp */
 		else
-			put_token(out, 'w', downcase_identifier(s, strlen(s), false, false));
+			put_word(out, downcase_identifier(s, strlen(s), false, false),
+					 query[location + strlen(s)] == '.', &in_temp);
 	}
 	scanner_finish(scanner);
 }
