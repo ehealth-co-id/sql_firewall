@@ -82,6 +82,14 @@ put_token(StringInfo out, char kind, const char *text)
 	appendBinaryStringInfo(out, text, len);
 }
 
+/* A quoted identifier or a parameter: kept as written. */
+static bool
+is_verbatim(const char *s)
+{
+	return s[0] == '"' || s[0] == '$' ||
+		((s[0] == 'u' || s[0] == 'U') && s[1] == '&' && s[2] == '"');
+}
+
 /*
  * Is the name a temporary schema or table as PostgreSQL generates them, such as
  * pg_temp_3 or pg_temp_16416_2?  REFRESH MATERIALIZED VIEW CONCURRENTLY uses
@@ -157,8 +165,7 @@ fw_put_tokens(StringInfo out, const char *query)
 
 			put_token(out, kind == 'b' || kind == 'x' ? kind : 's', value.str);
 		}
-		else if (s[0] == '"' || s[0] == '$' ||
-				 ((s[0] == 'u' || s[0] == 'U') && s[1] == '&' && s[2] == '"'))
+		else if (is_verbatim(s))
 			put_token(out, 'q', s);
 		else if (strcmp(s, ".") == 0)
 			put_token(out, 'w', s);		/* keeps in_temp */
