@@ -95,18 +95,13 @@ deny(Oid funcid)
 			return;
 		warned_for = funcid;
 		warned_at = GetCurrentStatementStartTimestamp();
-		fw_count_warning();
 	}
-	else
-		fw_count_error();
 
-	ereport(permissive ? WARNING : ERROR,
-			(errcode(ERRCODE_S_R_E_PROHIBITED_SQL_STATEMENT_ATTEMPTED),
-			 errmsg("Prohibited function call"),
-			 errdetail_log("Function %s (%u) is in sql_firewall.denied_functions for role \"%s\", database \"%s\".",
-						   format_procedure_qualified(funcid), funcid,
-						   GetUserNameFromId(GetUserId(), false),
-						   get_database_name(MyDatabaseId))));
+	fw_violation("Prohibited function call",
+				 psprintf("Function %s (%u) is in sql_firewall.denied_functions for role \"%s\", database \"%s\".",
+						  format_procedure_qualified(funcid), funcid,
+						  GetUserNameFromId(GetUserId(), false),
+						  get_database_name(MyDatabaseId)));
 }
 
 static void

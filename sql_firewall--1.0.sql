@@ -14,7 +14,7 @@ LANGUAGE C;
 CREATE FUNCTION sql_firewall_rules(IN showtext boolean,
     OUT dbname name,
     OUT rolename name,
-    OUT is_utility boolean,
+    OUT kind text,
     OUT digest bytea,
     OUT status text,
     OUT query text,

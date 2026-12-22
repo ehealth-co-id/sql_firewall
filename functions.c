@@ -63,7 +63,8 @@ put_rule(FwEntry *entry, void *arg)
 
 	values[0] = NameGetDatum(&entry->key.dbname);
 	values[1] = NameGetDatum(&entry->key.rolename);
-	values[2] = BoolGetDatum(entry->key.kind == FW_KIND_UTILITY);
+	values[2] = CStringGetTextDatum(entry->key.kind == FW_KIND_UTILITY ?
+									"utility" : "query");
 	if (visible)
 	{
 		bytea	   *digest = palloc(VARHDRSZ + FW_DIGEST_LEN);

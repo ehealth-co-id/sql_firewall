@@ -119,19 +119,33 @@ make_key(FwKey *key, FwKind kind, const uint8 *digest)
 }
 
 /*
+ * Report something the firewall forbids: an error when enforcing, otherwise a
+ * warning, counted either way.  The client learns only the message.
+ */
+void
+fw_violation(const char *message, const char *detail_log)
+{
+	bool		permissive = (fw_mode == FW_MODE_PERMISSIVE);
+
+	if (permissive)
+		fw_count_warning();
+	else
+		fw_count_error();
+
+	ereport(permissive ? WARNING : ERROR,
+			(errcode(ERRCODE_S_R_E_PROHIBITED_SQL_STATEMENT_ATTEMPTED),
+			 errmsg("%s", message),
+			 errdetail_log("%s", detail_log)));
+}
+
+/*
  * A statement that has no rule: warn or fail, depending on the mode.  The
  * client learns nothing but that; the server log says the rest.
  */
 static void
 reject(const char *reason, FwKind kind, const FwKey *key, const char *text)
 {
-	bool		enforcing = (fw_mode == FW_MODE_ENFORCING);
 	char	   *rule = "";
-
-	if (enforcing)
-		fw_count_error();
-	else
-		fw_count_warning();
 
 	if (key)
 	{
@@ -144,15 +158,13 @@ reject(const char *reason, FwKind kind, const FwKey *key, const char *text)
 						quote_literal_cstr(NameStr(key->rolename)), hex);
 	}
 
-	ereport(enforcing ? ERROR : WARNING,
-			(errcode(ERRCODE_S_R_E_PROHIBITED_SQL_STATEMENT_ATTEMPTED),
-			 errmsg("Prohibited SQL statement"),
-			 errdetail_log("%s: role \"%s\" (%u), database \"%s\" (%u), %s statement%s. Statement: %s",
-						   reason, GetUserNameFromId(GetUserId(), false),
-						   GetUserId(), get_database_name(MyDatabaseId),
-						   MyDatabaseId,
-						   kind == FW_KIND_UTILITY ? "utility" : "optimizable",
-						   rule, fw_normalize(text))));
+	fw_violation("Prohibited SQL statement",
+				 psprintf("%s: role \"%s\" (%u), database \"%s\" (%u), %s statement%s. Statement: %s",
+						  reason, GetUserNameFromId(GetUserId(), false),
+						  GetUserId(), get_database_name(MyDatabaseId),
+						  MyDatabaseId,
+						  kind == FW_KIND_UTILITY ? "utility" : "optimizable",
+						  rule, fw_normalize(text)));
 }
 
 /*

@@ -53,8 +53,21 @@ publish(StringInfo snapshot)
 	MyProc->delayChkptFlags |= DELAY_CHKPT_START;
 	PG_TRY();
 	{
+		const char *logged = snapshot->data;
+
+#ifdef FW_TEST_STALL
+		/* tests log a record that replay cannot read */
+		if (access(FW_FILE ".garble", F_OK) == 0)
+		{
+			char	   *copy = palloc(snapshot->len);
+
+			memcpy(copy, snapshot->data, snapshot->len);
+			copy[snapshot->len - 1] ^= 1;
+			logged = copy;
+		}
+#endif
 		XLogBeginInsert();
-		XLogRegisterData((void *) snapshot->data, snapshot->len);
+		XLogRegisterData((void *) logged, snapshot->len);
 		lsn = XLogInsert(FW_RMGR_ID, FW_XLOG_RULES);
 		XLogFlush(lsn);
 #ifdef FW_TEST_STALL
@@ -137,15 +150,21 @@ fw_redo(XLogReaderState *record)
 	if ((XLogRecGetInfo(record) & ~XLR_INFO_MASK) != FW_XLOG_RULES)
 		problem = "unknown record type";
 	else
-		problem = fw_snapshot_problem(data, len);
+		problem = fw_format_problem(data, len);
 
+	/*
+	 * The change may have removed rules, so keeping the old ones could allow
+	 * what the primary no longer does.  Keep none instead.
+	 */
 	if (problem)
 	{
 		ereport(LOG,
-				(errmsg("sql_firewall ignores the rule change at %X/%X: %s",
+				(errmsg("sql_firewall discards all rules: cannot use the rule change at %X/%X: %s",
 						LSN_FORMAT_ARGS(record->ReadRecPtr), problem),
-				 errdetail("The record has %d bytes. The rules stay as before.", len),
-				 errhint("Check that the sql_firewall version and PostgreSQL major version match the primary's.")));
+				 errdetail("The record has %d bytes. The old rule file is renamed to \"%s\".",
+						   len, FW_FILE ".bad"),
+				 errhint("Upgrade sql_firewall here to the primary's version or later; the next rule change on the primary restores the rules.")));
+		fw_store_discard();
 		return;
 	}
 

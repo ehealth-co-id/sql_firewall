@@ -137,6 +137,7 @@ equals 'permissive: one warning and the row' "$(echo "$out" | grep -c 'WARNING')
 mode disabled
 equals 'sequence never advanced' "$(sql -c 'SELECT is_called FROM args')" f
 equals 'error counter counts' "$(sql -c 'SELECT sql_error > 5, sql_warning FROM sql_firewall.sql_firewall_stat')" 't|1'
+equals 'kind is text' "$(sql -c "SELECT string_agg(DISTINCT kind, ',' ORDER BY kind) FROM sql_firewall.sql_firewall_statements")" 'query,utility'
 equals 'constants are hidden' \
 	"$(sql -c "SELECT query FROM sql_firewall.sql_firewall_statements WHERE status = 'approved' AND query LIKE 'SELECT v FROM public_data WHERE%'")" \
 	'SELECT v FROM public_data WHERE id = ?'
@@ -263,6 +264,23 @@ export PGOPTIONS='-c sql_firewall.firewall=disabled'
 out=$(on_standby -c 'SELECT sql_firewall_reset()')
 case $out in *'on a standby'*) ok 'standby: changes refused' ;; *) not_ok 'standby: changes refused' "$out" ;; esac
 unset PGOPTIONS
+# A change the standby cannot read may have removed rules: it keeps none.
+touch "$PGDATA/sql_firewall/rules.garble"
+q4='SELECT id, id FROM public_data'
+mode enforcing
+sql -U app -c "$q4" >/dev/null
+mode disabled
+change approve "$q4" >/dev/null
+rm "$PGDATA/sql_firewall/rules.garble"
+until_standby blocked 'standby: unreadable change discards the rules'
+if [ -f "$standby/sql_firewall/rules.bad" ] && grep -q 'discards all rules.*checksum' /tmp/standby.log
+then ok 'standby: discarded rules are kept aside and reported'
+else not_ok 'standby: discarded rules are kept aside and reported' "$(ls "$standby/sql_firewall")"; fi
+pg_ctl -D "$standby" stop -s -m fast
+standby_start
+until_standby blocked 'standby: discarded rules stay gone'
+change delete "$q4" >/dev/null
+until_standby allowed 'standby: the next change restores them'
 q3='SELECT v, id FROM public_data'
 on_standby -U app -c "$q3" >/dev/null
 pg_ctl -D "$standby" promote -s -w

@@ -185,6 +185,10 @@ standbys. Changes are made on the primary.
 * Pending rules (at most 500) and call counts live in memory only and are
   lost on restart.
 * Logical replication does not carry rules.
+* Upgrade sql_firewall on standbys before the primary. A standby that cannot
+  read a rule change discards all its rules, so in the "enforcing" mode it
+  then blocks statements until it is upgraded and the primary's rules change
+  again.
 * A rule file that is damaged, or written by another major version or
   fingerprint version, is renamed to rules.bad and no rules are loaded.
   Restore a good copy and restart, or learn the rules again.
@@ -199,7 +203,7 @@ Views
 
 * sql_firewall.sql_firewall_statements
 
-  The rules, with the columns dbname, rolename, is_utility, digest, status
+  The rules, with the columns dbname, rolename, kind ('query' or 'utility'), digest, status
   ('approved' or 'pending'), query and calls. Users other than superusers
   see the query text and digest of their own rules only.
 

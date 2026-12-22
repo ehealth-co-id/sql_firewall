@@ -21,7 +21,8 @@ fingerprint is in [fingerprint-design.md](fingerprint-design.md).
 | `fingerprint.c` | canonical encoding of a query tree, and its SHA-256 |
 | `plancarry.c` | carries the digest on a `PlannedStmt` |
 | `normalize.c` | display text; drives the core scanner |
-| `store.c` | rules in shared memory and the file format |
+| `store.c` | rules in shared memory and the rule file |
+| `format.c` | the bytes of a rule set, for the file and WAL |
 | `wal.c` | the one path that changes approved rules, and replay |
 | `deny.c` | function deny list |
 | `functions.c`, `sql_firewall--1.0.sql` | SQL interface |
@@ -67,8 +68,13 @@ It is approved or pending.
   checkpoint can complete in between, and a crash then loses the change.
 - Logging the whole set keeps replay simple: the last record wins, and a later
   change repairs an earlier failed file write. Replay never raises an error.
-- The file carries the fingerprint version, the PostgreSQL major version and a
-  checksum. One that cannot be used is renamed to `rules.bad`.
+- A rule set carries a format version, the fingerprint version, the PostgreSQL
+  major version and a checksum. A file that cannot be used is renamed to
+  `rules.bad`.
+- A new field raises the format version; readers accept older versions and
+  refuse newer ones.
+- A standby that cannot read a change discards all its approved rules, because
+  the change may have removed some. Upgrade standbys before the primary.
 - Queries take only the shared lock.
 
 The resource manager uses ID 128, which is reserved for experiments. A standby
