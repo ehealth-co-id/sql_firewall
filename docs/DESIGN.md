@@ -97,7 +97,12 @@ per role or database.
 test/in-container.sh 18    # one version
 test/all.sh                # 15 to 19, in parallel
 test/bench.sh 18           # enforcing against disabled, many clients
+test/try.sh FILE.sql       # which statements are learned but not recognised
+REGRESS=... test/digests.sh REF   # did a change alter any fingerprint
 ```
+
+When something does not match, set `sql_firewall.log_decisions = on`: every
+check writes its decision, digest and statement to the server log.
 
 `ENGINE=docker` uses Docker. `ENGINE` can also be the path of `wslc.exe`, but no
 run with it has finished yet.
@@ -114,6 +119,9 @@ run with it has finished yet.
 
 ## Open items
 
+- **`REFRESH MATERIALIZED VIEW CONCURRENTLY` fails in `enforcing` mode.** Its
+  internal statements name temporary tables after the session's temporary
+  schema and the view's OID, so learned rules do not match again.
 - Reserve a resource manager ID on the PostgreSQL wiki before release.
 - Overhead: the target is under 5% on `pgbench -S`. It has not been confirmed
   on the finished code with many clients.

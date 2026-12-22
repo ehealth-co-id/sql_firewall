@@ -90,6 +90,7 @@ typedef struct FwRecord
 } FwRecord;
 
 /* GUC variables */
+extern bool fw_log_decisions;
 extern int	fw_mode;
 extern int	fw_max_rules;
 extern int	fw_query_size;

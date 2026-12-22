@@ -131,6 +131,12 @@ GUC Parameters
 
   In the "permissive" mode a listed function runs, with a warning.
 
+* sql_firewall.log_decisions
+
+  Off by default. When on, every check writes one line to the server log:
+  the decision, the kind, the digest and the statement without constants.
+  Superusers can set it per role, database or session.
+
 * sql_firewall.sensitive_functions
 
   Functions that make every constant of the calling statement part of its

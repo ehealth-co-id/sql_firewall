@@ -42,6 +42,7 @@ PG_MODULE_MAGIC;
 
 void		_PG_init(void);
 
+bool		fw_log_decisions = false;
 int			fw_mode = FW_MODE_DISABLED;
 int			fw_max_rules = 5000;
 int			fw_query_size = 1024;
@@ -169,6 +170,34 @@ reject(const char *reason, FwKind kind, const FwKey *key, const char *text)
 }
 
 /*
+ * sql_firewall.log_decisions: one line per check, to learn why a statement did
+ * or didn't match a rule.  Constants are removed from the statement.
+ */
+static void
+log_decision(const char *decision, FwKind kind, const uint8 *digest,
+			 const Statement *statement)
+{
+	char		hex[FW_DIGEST_LEN * 2 + 1] = "-";
+	char	   *text;
+
+	if (!fw_log_decisions)
+		return;
+	if (digest)
+		for (int i = 0; i < FW_DIGEST_LEN; i++)
+			sprintf(hex + i * 2, "%02x", digest[i]);
+	text = pstrdup(fw_normalize(statement_text(statement)));
+	for (char *p = text; *p; p++)
+		if (*p == '\n' || *p == '\r')
+			*p = ' ';
+
+	ereport(LOG,
+			(errmsg("sql_firewall decision: %s, %s, digest %s: %s", decision,
+					kind == FW_KIND_UTILITY ? "utility" : "query", hex, text),
+			 errhidestmt(true),
+			 errhidecontext(true)));
+}
+
+/*
  * Decide about a statement before it runs; digest is NULL if it has none.
  * The text is copied only if there is no rule.  In learning and permissive
  * mode *record says what to remember after PostgreSQL has accepted it.
@@ -184,6 +213,7 @@ check_statement(FwKind kind, const uint8 *digest, const Statement *statement,
 
 	if (digest == NULL)
 	{
+		log_decision("no fingerprint", kind, NULL, statement);
 		text = statement_text(statement);
 		if (fw_mode == FW_MODE_LEARNING)
 			ereport(WARNING,
@@ -200,7 +230,11 @@ check_statement(FwKind kind, const uint8 *digest, const Statement *statement,
 
 	make_key(&record->key, kind, digest);
 	if (fw_store_allows(&record->key))
+	{
+		log_decision("allowed", kind, digest, statement);
 		return;
+	}
+	log_decision("no rule", kind, digest, statement);
 
 	text = statement_text(statement);
 
@@ -435,6 +469,11 @@ _PG_init(void)
 	 */
 	if (!process_shared_preload_libraries_in_progress)
 		return;
+
+	DefineCustomBoolVariable("sql_firewall.log_decisions",
+							 "Logs every check, with the statement's digest.",
+							 NULL, &fw_log_decisions, false,
+							 PGC_SUSET, 0, NULL, NULL, NULL);
 
 	DefineCustomIntVariable("sql_firewall.max",
 							"Sets the maximum number of rules.",

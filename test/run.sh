@@ -138,6 +138,9 @@ mode disabled
 equals 'sequence never advanced' "$(sql -c 'SELECT is_called FROM args')" f
 equals 'error counter counts' "$(sql -c 'SELECT sql_error > 5, sql_warning FROM sql_firewall.sql_firewall_stat')" 't|1'
 equals 'kind is text' "$(sql -c "SELECT string_agg(DISTINCT kind, ',' ORDER BY kind) FROM sql_firewall.sql_firewall_statements")" 'query,utility'
+PGOPTIONS='-c sql_firewall.log_decisions=on -c sql_firewall.firewall=permissive' sql -c 'SELECT v FROM public_data WHERE id = 5' >/dev/null
+if grep -Eq 'sql_firewall decision: (allowed|no rule), query, digest [0-9a-f]{64}: SELECT v FROM public_data WHERE id = \?' /tmp/server.log
+then ok 'decisions are logged on request'; else not_ok 'decisions are logged on request' 'no line'; fi
 equals 'constants are hidden' \
 	"$(sql -c "SELECT query FROM sql_firewall.sql_firewall_statements WHERE status = 'approved' AND query LIKE 'SELECT v FROM public_data WHERE%'")" \
 	'SELECT v FROM public_data WHERE id = ?'
@@ -414,6 +417,11 @@ case $out in *'permission denied'*) ok 'deny: only superusers change the list' ;
 out=$(sql -c 'PREPARE d AS SELECT * FROM d_set()' -c 'SET plan_cache_mode = force_generic_plan' \
 	-c 'EXECUTE d' -c "SET sql_firewall.denied_functions = 'd_set'" -c 'EXECUTE d')
 case $out in *'42'*'Prohibited function call'*) ok 'deny: cached plan' ;; *) not_ok 'deny: cached plan' "$out" ;; esac
+out=$(sql -c "SET sql_firewall.denied_functions = 'a, \"\"'")
+case $out in *'invalid value'*) ok 'deny: an empty name is refused' ;; *) not_ok 'deny: an empty name is refused' "$out" ;; esac
+out=$(sql -c 'BEGIN' -c "SET sql_firewall.denied_functions = 'md5'" -c 'ROLLBACK' -c 'SELECT length(md5($$x$$))' \
+	-c "SET sql_firewall.denied_functions = 'md5'" -c 'SELECT length(md5($$x$$))')
+case $out in *'32'*'Prohibited function call'*) ok 'deny: list follows rollback' ;; *) not_ok 'deny: list follows rollback' "$out" ;; esac
 mode permissive
 out=$(sql -U app -c 'INSERT INTO d_table SELECT generate_series(1, 5)')
 equals 'deny: permissive warns once' "$(echo "$out" | grep -c 'Prohibited function call')" 1
