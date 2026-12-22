@@ -78,8 +78,10 @@ set_text(FwEntry *entry, const char *query, int len, int encoding)
 static FwEntry *
 enter_rule(const FwKey *key, bool *found)
 {
-	FwEntry    *entry = hash_search(fw_rules, key, HASH_ENTER, found);
+	FwEntry    *entry;
 
+	Assert(LWLockHeldByMeInMode(fw->lock, LW_EXCLUSIVE));
+	entry = hash_search(fw_rules, key, HASH_ENTER, found);
 	if (!*found)
 	{
 		entry->approved = false;
@@ -150,6 +152,7 @@ remove_stale(const char *data, int len)
 	HASH_SEQ_STATUS seq;
 	FwEntry    *entry;
 
+	Assert(LWLockHeldByMeInMode(fw->lock, LW_EXCLUSIVE));
 	hash_seq_init(&seq, fw_rules);
 	while ((entry = hash_seq_search(&seq)) != NULL)
 		entry->seen = false;
@@ -176,8 +179,10 @@ static bool
 approve_record(const FwRecord *record)
 {
 	bool		found;
-	FwEntry    *entry = hash_search(fw_rules, &record->key, HASH_FIND, NULL);
+	FwEntry    *entry;
 
+	Assert(LWLockHeldByMeInMode(fw->lock, LW_EXCLUSIVE));
+	entry = hash_search(fw_rules, &record->key, HASH_FIND, NULL);
 	if ((!entry || !entry->approved) && fw->approved >= fw_max_rules)
 		return false;
 	entry = enter_rule(&record->key, &found);
