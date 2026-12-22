@@ -15,6 +15,8 @@ CONF
 pg_ctl start -s -w -l /tmp/log
 psql -q -d postgres -c 'create database regression'
 cp -r /regress /tmp/regress
+# end the statement on the server too: killing psql leaves it running
+export PGOPTIONS='-c statement_timeout=20s -c lock_timeout=5s'
 cd /tmp/regress
 for f in $(sed -n 's/^test: //p' parallel_schedule); do
 	[ -f "sql/$f.sql" ] || continue
