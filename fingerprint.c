@@ -1638,6 +1638,29 @@ digest_of(const char *data, int len, uint8 *digest)
 }
 
 /*
+ * A context for the many small allocations of one fingerprint, all freed
+ * together.  It is a child, so an error frees it too.  One per call, because
+ * a utility statement fingerprints the query inside it.
+ */
+static MemoryContext
+scratch_begin(MemoryContext *old)
+{
+	MemoryContext scratch = AllocSetContextCreate(CurrentMemoryContext,
+												  "sql_firewall fingerprint",
+												  ALLOCSET_SMALL_SIZES);
+
+	*old = MemoryContextSwitchTo(scratch);
+	return scratch;
+}
+
+static void
+scratch_end(MemoryContext scratch, MemoryContext old)
+{
+	MemoryContextSwitchTo(old);
+	MemoryContextDelete(scratch);
+}
+
+/*
  * Fingerprint a query.  Returns false if it holds something the walker does not
  * understand.  The caller decides what that means.
  */
@@ -1645,6 +1668,8 @@ bool
 fw_fingerprint_query(const Query *query, uint8 *digest)
 {
 	Walker		c = {0};
+	MemoryContext old;
+	MemoryContext scratch = scratch_begin(&old);
 
 	c.sensitive_names = sensitive_names();
 	c.out = makeStringInfo();
@@ -1658,11 +1683,10 @@ fw_fingerprint_query(const Query *query, uint8 *digest)
 		put_node(&c, query);
 	}
 
-	if (c.unsupported)
-		return false;
-
-	digest_of(c.out->data, c.out->len, digest);
-	return true;
+	if (!c.unsupported)
+		digest_of(c.out->data, c.out->len, digest);
+	scratch_end(scratch, old);
+	return !c.unsupported;
 }
 
 void
@@ -1777,6 +1801,8 @@ fw_fingerprint_utility(const Node *stmt, const char *statement, uint8 *digest)
 	Walker		c = {0};
 	bool		unsupported = false;
 	bool		done = false;
+	MemoryContext old;
+	MemoryContext scratch = scratch_begin(&old);
 
 	c.out = makeStringInfo();
 	put_str(&c, namespace_search_path);		/* decides what names mean */
@@ -1811,11 +1837,12 @@ fw_fingerprint_utility(const Node *stmt, const char *statement, uint8 *digest)
 			break;
 	}
 
-	if (unsupported)
-		return false;
-	if (!done)
-		fw_put_tokens(c.out, statement);
-
-	fw_sha256(c.out->data, c.out->len, digest);
-	return true;
+	if (!unsupported)
+	{
+		if (!done)
+			fw_put_tokens(c.out, statement);
+		fw_sha256(c.out->data, c.out->len, digest);
+	}
+	scratch_end(scratch, old);
+	return !unsupported;
 }
