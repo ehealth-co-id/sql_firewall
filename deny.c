@@ -34,7 +34,12 @@
 #include "sql_firewall.h"
 
 static char *denied_functions = NULL;
-static List *denied = NIL;		/* the setting, split */
+
+/*
+ * The setting, split: names one after another, ended by an empty one.  Built by
+ * the check hook, so that installing it cannot fail.
+ */
+static const char *denied = "";
 
 static object_access_hook_type prev_object_access_hook = NULL;
 static needs_fmgr_hook_type prev_needs_fmgr_hook = NULL;
@@ -43,7 +48,7 @@ static fmgr_hook_type prev_fmgr_hook = NULL;
 static bool
 is_active(void)
 {
-	return denied != NIL && fw_mode != FW_MODE_DISABLED && !creating_extension;
+	return denied[0] != '\0' && fw_mode != FW_MODE_DISABLED && !creating_extension;
 }
 
 /* Is the function listed, by name or schema.name? */
@@ -55,7 +60,6 @@ is_denied(Oid funcid)
 	char	   *schema;
 	char	   *qualified;
 	bool		result = false;
-	ListCell   *lc;
 
 	tuple = SearchSysCache1(PROCOID, ObjectIdGetDatum(funcid));
 	if (!HeapTupleIsValid(tuple))
@@ -64,10 +68,8 @@ is_denied(Oid funcid)
 	schema = get_namespace_name(form->pronamespace);
 	qualified = psprintf("%s.%s", schema ? schema : "", NameStr(form->proname));
 
-	foreach(lc, denied)
+	for (const char *name = denied; *name; name += strlen(name) + 1)
 	{
-		const char *name = lfirst(lc);
-
 		if (strcmp(name, NameStr(form->proname)) == 0 ||
 			strcmp(name, qualified) == 0)
 		{
@@ -143,34 +145,57 @@ check_denied(char **newval, void **extra, GucSource source)
 {
 	char	   *names = pstrdup(*newval);
 	List	   *list;
-	bool		ok = SplitIdentifierString(names, ',', &list);
+	ListCell   *lc;
+	char	   *flat;
+	char	   *to;
 
-	pfree(names);
-	if (!ok)
+	if (!SplitIdentifierString(names, ',', &list))
+	{
 		GUC_check_errdetail("Expected a comma-separated list of function names.");
-	return ok;
+		return false;
+	}
+	foreach(lc, list)
+		if (*(char *) lfirst(lc) == '\0')
+		{
+			/* it would end the list early */
+			GUC_check_errdetail("A function name is empty.");
+			return false;
+		}
+
+	/* the names can't take more room than the setting and two terminators */
+#if PG_VERSION_NUM >= 160000
+	flat = guc_malloc(LOG, strlen(*newval) + 2);
+#else
+	flat = malloc(strlen(*newval) + 2);
+#endif
+	if (!flat)
+		return false;
+	to = flat;
+	foreach(lc, list)
+	{
+		strcpy(to, lfirst(lc));
+		to += strlen(to) + 1;
+	}
+	*to = '\0';
+	*extra = flat;
+
+	list_free(list);
+	pfree(names);
+	return true;
 }
 
+/* Must not fail: a list that is half replaced would deny nothing. */
 static void
 assign_denied(const char *newval, void *extra)
 {
-	static char *buffer = NULL;
-	MemoryContext old;
-	bool		changed = buffer != NULL;
+	static bool assigned = false;
 
-	old = MemoryContextSwitchTo(TopMemoryContext);
-	list_free(denied);
-	denied = NIL;
-	if (buffer)
-		pfree(buffer);
-	buffer = pstrdup(newval);
-	/* the check hook has already accepted the syntax */
-	(void) SplitIdentifierString(buffer, ',', &denied);
-	MemoryContextSwitchTo(old);
+	denied = extra;
 
 	/* a cached plan may already have inlined a function now listed */
-	if (changed)
+	if (assigned)
 		ResetPlanCache();
+	assigned = true;
 }
 
 void
