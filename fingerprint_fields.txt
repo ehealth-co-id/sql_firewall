@@ -1,0 +1,659 @@
+# Every field of every node type that fingerprint.c walks, and what happens to
+# it.  test/check_fields.py fails if a PostgreSQL header has a field that isn't
+# listed here, so that a new major version forces a decision.
+#
+# structure  the value is part of the fingerprint
+# node       a child node or list, walked
+# object     resolved and written by qualified name
+# literal    a constant's value: written only if pinned
+# ignored    not part of the fingerprint
+
+Query.type ignored
+Query.commandType structure
+Query.querySource ignored
+Query.queryId ignored
+Query.canSetTag ignored
+Query.utilityStmt ignored
+Query.resultRelation structure
+Query.hasAggs ignored
+Query.hasWindowFuncs ignored
+Query.hasTargetSRFs ignored
+Query.hasSubLinks ignored
+Query.hasDistinctOn structure
+Query.hasRecursive structure
+Query.hasModifyingCTE ignored
+Query.hasForUpdate ignored
+Query.hasRowSecurity ignored
+Query.isReturn ignored
+Query.cteList node
+Query.rtable node
+Query.jointree node
+Query.mergeActionList node
+Query.mergeUseOuterJoin ignored
+Query.targetList node
+Query.override structure
+Query.onConflict node
+Query.returningList node
+Query.groupClause node
+Query.groupDistinct structure
+Query.groupingSets node
+Query.havingQual node
+Query.windowClause node
+Query.distinctClause node
+Query.sortClause node
+Query.limitOffset node
+Query.limitCount node
+Query.limitOption structure
+Query.rowMarks node
+Query.setOperations node
+Query.constraintDeps ignored
+Query.withCheckOptions node
+Query.stmt_location ignored
+Query.stmt_len ignored
+Query.rteperminfos ignored
+Query.mergeTargetRelation structure
+Query.mergeJoinCondition node
+Query.hasGroupRTE ignored
+Query.returningOldAlias ignored
+Query.returningNewAlias ignored
+
+RangeTblEntry.type ignored
+RangeTblEntry.rtekind structure
+RangeTblEntry.relid object
+RangeTblEntry.relkind structure
+RangeTblEntry.rellockmode ignored
+RangeTblEntry.tablesample node
+RangeTblEntry.subquery node
+RangeTblEntry.security_barrier structure
+RangeTblEntry.jointype structure
+RangeTblEntry.joinmergedcols structure
+RangeTblEntry.joinaliasvars node
+RangeTblEntry.joinleftcols ignored
+RangeTblEntry.joinrightcols ignored
+RangeTblEntry.join_using_alias ignored
+RangeTblEntry.functions node
+RangeTblEntry.funcordinality structure
+RangeTblEntry.tablefunc node
+RangeTblEntry.values_lists node
+RangeTblEntry.ctename structure
+RangeTblEntry.ctelevelsup structure
+RangeTblEntry.self_reference structure
+RangeTblEntry.coltypes object
+RangeTblEntry.coltypmods node
+RangeTblEntry.colcollations object
+RangeTblEntry.enrname structure
+RangeTblEntry.enrtuples ignored
+RangeTblEntry.alias ignored
+RangeTblEntry.eref ignored
+RangeTblEntry.lateral structure
+RangeTblEntry.inh structure
+RangeTblEntry.inFromCl ignored
+RangeTblEntry.requiredPerms ignored
+RangeTblEntry.checkAsUser ignored
+RangeTblEntry.selectedCols ignored
+RangeTblEntry.insertedCols ignored
+RangeTblEntry.updatedCols ignored
+RangeTblEntry.extraUpdatedCols ignored
+RangeTblEntry.securityQuals node
+RangeTblEntry.perminfoindex ignored
+RangeTblEntry.groupexprs node
+
+TableSampleClause.type ignored
+TableSampleClause.tsmhandler object
+TableSampleClause.args node
+TableSampleClause.repeatable node
+
+TableFunc.type ignored
+TableFunc.ns_uris node
+TableFunc.ns_names node
+TableFunc.docexpr node
+TableFunc.rowexpr node
+TableFunc.colnames node
+TableFunc.coltypes object
+TableFunc.coltypmods node
+TableFunc.colcollations object
+TableFunc.colexprs node
+TableFunc.coldefexprs node
+TableFunc.notnulls node
+TableFunc.ordinalitycol structure
+TableFunc.location ignored
+TableFunc.functype structure
+TableFunc.colvalexprs node
+TableFunc.passingvalexprs node
+TableFunc.plan node
+
+SortGroupClause.type ignored
+SortGroupClause.tleSortGroupRef structure
+SortGroupClause.eqop object
+SortGroupClause.sortop object
+SortGroupClause.nulls_first structure
+SortGroupClause.hashable ignored
+SortGroupClause.reverse_sort structure
+
+GroupingSet.type ignored
+GroupingSet.kind structure
+GroupingSet.content node
+GroupingSet.location ignored
+
+WindowClause.type ignored
+WindowClause.name ignored
+WindowClause.refname ignored
+WindowClause.partitionClause node
+WindowClause.orderClause node
+WindowClause.frameOptions structure
+WindowClause.startOffset node
+WindowClause.endOffset node
+WindowClause.runCondition ignored
+WindowClause.startInRangeFunc object
+WindowClause.endInRangeFunc object
+WindowClause.inRangeColl object
+WindowClause.inRangeAsc structure
+WindowClause.inRangeNullsFirst structure
+WindowClause.winref structure
+WindowClause.copiedOrder ignored
+
+RowMarkClause.type ignored
+RowMarkClause.rti structure
+RowMarkClause.strength structure
+RowMarkClause.waitPolicy structure
+RowMarkClause.pushedDown structure
+
+WithCheckOption.type ignored
+WithCheckOption.kind structure
+WithCheckOption.relname ignored
+WithCheckOption.polname ignored
+WithCheckOption.qual node
+WithCheckOption.cascaded structure
+
+CommonTableExpr.type ignored
+CommonTableExpr.ctename ignored
+CommonTableExpr.aliascolnames ignored
+CommonTableExpr.ctematerialized structure
+CommonTableExpr.ctequery node
+CommonTableExpr.search_clause node
+CommonTableExpr.cycle_clause node
+CommonTableExpr.location ignored
+CommonTableExpr.cterecursive structure
+CommonTableExpr.cterefcount ignored
+CommonTableExpr.ctecolnames ignored
+CommonTableExpr.ctecoltypes object
+CommonTableExpr.ctecoltypmods node
+CommonTableExpr.ctecolcollations object
+
+CTESearchClause.type ignored
+CTESearchClause.search_col_list node
+CTESearchClause.search_breadth_first structure
+CTESearchClause.search_seq_column ignored
+CTESearchClause.location ignored
+
+CTECycleClause.type ignored
+CTECycleClause.cycle_col_list node
+CTECycleClause.cycle_mark_column ignored
+CTECycleClause.cycle_mark_value node
+CTECycleClause.cycle_mark_default node
+CTECycleClause.cycle_path_column ignored
+CTECycleClause.location ignored
+CTECycleClause.cycle_mark_type object
+CTECycleClause.cycle_mark_typmod structure
+CTECycleClause.cycle_mark_collation object
+CTECycleClause.cycle_mark_neop object
+
+TargetEntry.xpr ignored
+TargetEntry.expr node
+TargetEntry.resno structure
+TargetEntry.resname ignored
+TargetEntry.ressortgroupref structure
+TargetEntry.resorigtbl ignored
+TargetEntry.resorigcol ignored
+TargetEntry.resjunk structure
+
+RangeTblRef.type ignored
+RangeTblRef.rtindex structure
+
+JoinExpr.type ignored
+JoinExpr.jointype structure
+JoinExpr.isNatural structure
+JoinExpr.larg node
+JoinExpr.rarg node
+JoinExpr.usingClause node
+JoinExpr.join_using_alias ignored
+JoinExpr.quals node
+JoinExpr.alias ignored
+JoinExpr.rtindex structure
+
+FromExpr.type ignored
+FromExpr.fromlist node
+FromExpr.quals node
+
+OnConflictExpr.type ignored
+OnConflictExpr.action structure
+OnConflictExpr.arbiterElems node
+OnConflictExpr.arbiterWhere node
+OnConflictExpr.constraint object
+OnConflictExpr.onConflictSet node
+OnConflictExpr.onConflictWhere node
+OnConflictExpr.exclRelIndex structure
+OnConflictExpr.exclRelTlist node
+OnConflictExpr.lockStrength structure
+
+MergeAction.type ignored
+MergeAction.matched structure
+MergeAction.commandType structure
+MergeAction.override structure
+MergeAction.qual node
+MergeAction.targetList node
+MergeAction.updateColnos node
+MergeAction.matchKind structure
+
+SetOperationStmt.type ignored
+SetOperationStmt.op structure
+SetOperationStmt.all structure
+SetOperationStmt.larg node
+SetOperationStmt.rarg node
+SetOperationStmt.colTypes object
+SetOperationStmt.colTypmods node
+SetOperationStmt.colCollations object
+SetOperationStmt.groupClauses node
+
+RangeTblFunction.type ignored
+RangeTblFunction.funcexpr node
+RangeTblFunction.funccolcount structure
+RangeTblFunction.funccolnames node
+RangeTblFunction.funccoltypes object
+RangeTblFunction.funccoltypmods node
+RangeTblFunction.funccolcollations object
+RangeTblFunction.funcparams ignored
+
+Var.xpr ignored
+Var.varno structure
+Var.varattno structure
+Var.vartype object
+Var.vartypmod structure
+Var.varcollid object
+Var.varlevelsup structure
+Var.varnosyn ignored
+Var.varattnosyn ignored
+Var.location ignored
+Var.varnullingrels ignored
+Var.varreturningtype structure
+
+Const.xpr ignored
+Const.consttype object
+Const.consttypmod structure
+Const.constcollid object
+Const.constlen ignored
+Const.constvalue literal
+Const.constisnull structure
+Const.constbyval ignored
+Const.location ignored
+
+Param.xpr ignored
+Param.paramkind structure
+Param.paramid structure
+Param.paramtype object
+Param.paramtypmod structure
+Param.paramcollid object
+Param.location ignored
+
+Aggref.xpr ignored
+Aggref.aggfnoid object
+Aggref.aggtype object
+Aggref.aggcollid object
+Aggref.inputcollid object
+Aggref.aggtranstype ignored
+Aggref.aggargtypes object
+Aggref.aggdirectargs node
+Aggref.args node
+Aggref.aggorder node
+Aggref.aggdistinct node
+Aggref.aggfilter node
+Aggref.aggstar structure
+Aggref.aggvariadic structure
+Aggref.aggkind structure
+Aggref.agglevelsup structure
+Aggref.aggsplit ignored
+Aggref.aggno ignored
+Aggref.aggtransno ignored
+Aggref.location ignored
+Aggref.aggpresorted ignored
+
+GroupingFunc.xpr ignored
+GroupingFunc.args node
+GroupingFunc.refs node
+GroupingFunc.cols ignored
+GroupingFunc.agglevelsup structure
+GroupingFunc.location ignored
+
+WindowFunc.xpr ignored
+WindowFunc.winfnoid object
+WindowFunc.wintype object
+WindowFunc.wincollid object
+WindowFunc.inputcollid object
+WindowFunc.args node
+WindowFunc.aggfilter node
+WindowFunc.winref structure
+WindowFunc.winstar structure
+WindowFunc.winagg structure
+WindowFunc.location ignored
+WindowFunc.runCondition node
+WindowFunc.ignore_nulls structure
+
+WindowFuncRunCondition.xpr ignored
+WindowFuncRunCondition.opno object
+WindowFuncRunCondition.inputcollid object
+WindowFuncRunCondition.wfunc_left structure
+WindowFuncRunCondition.arg node
+
+MergeSupportFunc.xpr ignored
+MergeSupportFunc.msftype object
+MergeSupportFunc.msfcollid object
+MergeSupportFunc.location ignored
+
+SubscriptingRef.xpr ignored
+SubscriptingRef.refcontainertype object
+SubscriptingRef.refelemtype object
+SubscriptingRef.refrestype object
+SubscriptingRef.reftypmod structure
+SubscriptingRef.refcollid object
+SubscriptingRef.refupperindexpr node
+SubscriptingRef.reflowerindexpr node
+SubscriptingRef.refexpr node
+SubscriptingRef.refassgnexpr node
+
+FuncExpr.xpr ignored
+FuncExpr.funcid object
+FuncExpr.funcresulttype object
+FuncExpr.funcretset structure
+FuncExpr.funcvariadic structure
+FuncExpr.funcformat ignored
+FuncExpr.funccollid object
+FuncExpr.inputcollid object
+FuncExpr.args node
+FuncExpr.location ignored
+
+NamedArgExpr.xpr ignored
+NamedArgExpr.arg node
+NamedArgExpr.name structure
+NamedArgExpr.argnumber structure
+NamedArgExpr.location ignored
+
+OpExpr.xpr ignored
+OpExpr.opno object
+OpExpr.opfuncid ignored
+OpExpr.opresulttype object
+OpExpr.opretset structure
+OpExpr.opcollid object
+OpExpr.inputcollid object
+OpExpr.args node
+OpExpr.location ignored
+
+ScalarArrayOpExpr.xpr ignored
+ScalarArrayOpExpr.opno object
+ScalarArrayOpExpr.opfuncid ignored
+ScalarArrayOpExpr.hashfuncid ignored
+ScalarArrayOpExpr.negfuncid ignored
+ScalarArrayOpExpr.useOr structure
+ScalarArrayOpExpr.inputcollid object
+ScalarArrayOpExpr.args node
+ScalarArrayOpExpr.location ignored
+
+BoolExpr.xpr ignored
+BoolExpr.boolop structure
+BoolExpr.args node
+BoolExpr.location ignored
+
+SubLink.xpr ignored
+SubLink.subLinkType structure
+SubLink.subLinkId structure
+SubLink.testexpr node
+SubLink.operName ignored
+SubLink.subselect node
+SubLink.location ignored
+
+FieldSelect.xpr ignored
+FieldSelect.arg node
+FieldSelect.fieldnum structure
+FieldSelect.resulttype object
+FieldSelect.resulttypmod structure
+FieldSelect.resultcollid object
+
+FieldStore.xpr ignored
+FieldStore.arg node
+FieldStore.newvals node
+FieldStore.fieldnums node
+FieldStore.resulttype object
+
+RelabelType.xpr ignored
+RelabelType.arg node
+RelabelType.resulttype object
+RelabelType.resulttypmod structure
+RelabelType.resultcollid object
+RelabelType.relabelformat ignored
+RelabelType.location ignored
+
+CoerceViaIO.xpr ignored
+CoerceViaIO.arg node
+CoerceViaIO.resulttype object
+CoerceViaIO.resultcollid object
+CoerceViaIO.coerceformat ignored
+CoerceViaIO.location ignored
+
+ArrayCoerceExpr.xpr ignored
+ArrayCoerceExpr.arg node
+ArrayCoerceExpr.elemexpr node
+ArrayCoerceExpr.resulttype object
+ArrayCoerceExpr.resulttypmod structure
+ArrayCoerceExpr.resultcollid object
+ArrayCoerceExpr.coerceformat ignored
+ArrayCoerceExpr.location ignored
+
+ConvertRowtypeExpr.xpr ignored
+ConvertRowtypeExpr.arg node
+ConvertRowtypeExpr.resulttype object
+ConvertRowtypeExpr.convertformat ignored
+ConvertRowtypeExpr.location ignored
+
+CollateExpr.xpr ignored
+CollateExpr.arg node
+CollateExpr.collOid object
+CollateExpr.location ignored
+
+CaseExpr.xpr ignored
+CaseExpr.casetype object
+CaseExpr.casecollid object
+CaseExpr.arg node
+CaseExpr.args node
+CaseExpr.defresult node
+CaseExpr.location ignored
+
+CaseWhen.xpr ignored
+CaseWhen.expr node
+CaseWhen.result node
+CaseWhen.location ignored
+
+CaseTestExpr.xpr ignored
+CaseTestExpr.typeId object
+CaseTestExpr.typeMod structure
+CaseTestExpr.collation object
+
+ArrayExpr.xpr ignored
+ArrayExpr.array_typeid object
+ArrayExpr.array_collid object
+ArrayExpr.element_typeid object
+ArrayExpr.elements node
+ArrayExpr.multidims structure
+ArrayExpr.location ignored
+ArrayExpr.list_start ignored
+ArrayExpr.list_end ignored
+
+RowExpr.xpr ignored
+RowExpr.args node
+RowExpr.row_typeid object
+RowExpr.row_format ignored
+RowExpr.colnames node
+RowExpr.location ignored
+
+RowCompareExpr.xpr ignored
+RowCompareExpr.rctype structure
+RowCompareExpr.opnos object
+RowCompareExpr.opfamilies ignored
+RowCompareExpr.inputcollids object
+RowCompareExpr.largs node
+RowCompareExpr.rargs node
+RowCompareExpr.cmptype structure
+
+CoalesceExpr.xpr ignored
+CoalesceExpr.coalescetype object
+CoalesceExpr.coalescecollid object
+CoalesceExpr.args node
+CoalesceExpr.location ignored
+
+MinMaxExpr.xpr ignored
+MinMaxExpr.minmaxtype object
+MinMaxExpr.minmaxcollid object
+MinMaxExpr.inputcollid object
+MinMaxExpr.op structure
+MinMaxExpr.args node
+MinMaxExpr.location ignored
+
+SQLValueFunction.xpr ignored
+SQLValueFunction.op structure
+SQLValueFunction.type object
+SQLValueFunction.typmod structure
+SQLValueFunction.location ignored
+
+XmlExpr.xpr ignored
+XmlExpr.op structure
+XmlExpr.name structure
+XmlExpr.named_args node
+XmlExpr.arg_names node
+XmlExpr.args node
+XmlExpr.xmloption structure
+XmlExpr.type object
+XmlExpr.typmod structure
+XmlExpr.location ignored
+XmlExpr.indent structure
+
+JsonFormat.type ignored
+JsonFormat.format_type structure
+JsonFormat.encoding structure
+JsonFormat.location ignored
+
+JsonReturning.type ignored
+JsonReturning.format node
+JsonReturning.typid object
+JsonReturning.typmod structure
+
+JsonValueExpr.type ignored
+JsonValueExpr.raw_expr node
+JsonValueExpr.formatted_expr node
+JsonValueExpr.format node
+
+JsonConstructorExpr.xpr ignored
+JsonConstructorExpr.type structure
+JsonConstructorExpr.args node
+JsonConstructorExpr.func node
+JsonConstructorExpr.coercion node
+JsonConstructorExpr.returning node
+JsonConstructorExpr.absent_on_null structure
+JsonConstructorExpr.unique structure
+JsonConstructorExpr.location ignored
+JsonConstructorExpr.orig_query ignored
+JsonConstructorExpr.format node
+
+JsonIsPredicate.type ignored
+JsonIsPredicate.expr node
+JsonIsPredicate.format node
+JsonIsPredicate.item_type structure
+JsonIsPredicate.unique_keys structure
+JsonIsPredicate.location ignored
+JsonIsPredicate.exprBaseType object
+
+JsonBehavior.type ignored
+JsonBehavior.btype structure
+JsonBehavior.expr node
+JsonBehavior.coerce structure
+JsonBehavior.location ignored
+
+JsonExpr.xpr ignored
+JsonExpr.op structure
+JsonExpr.column_name ignored
+JsonExpr.formatted_expr node
+JsonExpr.format node
+JsonExpr.path_spec node
+JsonExpr.returning node
+JsonExpr.passing_names node
+JsonExpr.passing_values node
+JsonExpr.on_empty node
+JsonExpr.on_error node
+JsonExpr.use_io_coercion structure
+JsonExpr.use_json_coercion structure
+JsonExpr.wrapper structure
+JsonExpr.omit_quotes structure
+JsonExpr.collation object
+JsonExpr.location ignored
+
+JsonTablePath.type ignored
+JsonTablePath.value node
+JsonTablePath.name ignored
+
+JsonTablePathScan.plan structure
+JsonTablePathScan.path node
+JsonTablePathScan.errorOnError structure
+JsonTablePathScan.child node
+JsonTablePathScan.colMin structure
+JsonTablePathScan.colMax structure
+
+JsonTableSiblingJoin.plan structure
+JsonTableSiblingJoin.lplan node
+JsonTableSiblingJoin.rplan node
+
+NullTest.xpr ignored
+NullTest.arg node
+NullTest.nulltesttype structure
+NullTest.argisrow structure
+NullTest.location ignored
+
+BooleanTest.xpr ignored
+BooleanTest.arg node
+BooleanTest.booltesttype structure
+BooleanTest.location ignored
+
+CoerceToDomain.xpr ignored
+CoerceToDomain.arg node
+CoerceToDomain.resulttype object
+CoerceToDomain.resulttypmod structure
+CoerceToDomain.resultcollid object
+CoerceToDomain.coercionformat ignored
+CoerceToDomain.location ignored
+
+CoerceToDomainValue.xpr ignored
+CoerceToDomainValue.typeId object
+CoerceToDomainValue.typeMod structure
+CoerceToDomainValue.collation object
+CoerceToDomainValue.location ignored
+
+SetToDefault.xpr ignored
+SetToDefault.typeId object
+SetToDefault.typeMod structure
+SetToDefault.collation object
+SetToDefault.location ignored
+
+CurrentOfExpr.xpr ignored
+CurrentOfExpr.cvarno structure
+CurrentOfExpr.cursor_name ignored
+CurrentOfExpr.cursor_param structure
+
+NextValueExpr.xpr ignored
+NextValueExpr.seqid object
+NextValueExpr.typeId object
+
+InferenceElem.xpr ignored
+InferenceElem.expr node
+InferenceElem.infercollid object
+InferenceElem.inferopclass object
+
+ReturningExpr.xpr ignored
+ReturningExpr.retlevelsup structure
+ReturningExpr.retold structure
+ReturningExpr.retexpr node

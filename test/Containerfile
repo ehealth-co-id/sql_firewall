@@ -1,0 +1,4 @@
+ARG PG_MAJOR=18
+FROM docker.io/library/postgres:${PG_MAJOR}
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential postgresql-server-dev-${PG_MAJOR}

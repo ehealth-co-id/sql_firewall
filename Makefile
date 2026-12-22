@@ -1,18 +1,19 @@
-# contrib/sql_firewall/Makefile
-
 MODULE_big = sql_firewall
-OBJS = sql_firewall.o
+OBJS = sql_firewall.o store.o normalize.o functions.o fingerprint.o plancarry.o wal.o deny.o format.o
 
 EXTENSION = sql_firewall
-DATA = sql_firewall--0.8.sql
+DATA = sql_firewall--1.0.sql
 
-ifdef USE_PGXS
-PG_CONFIG = pg_config
+PG_CONFIG ?= pg_config
 PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)
-else
-subdir = contrib/sql_firewall
-top_builddir = ../..
-include $(top_builddir)/src/Makefile.global
-include $(top_srcdir)/contrib/contrib-global.mk
-endif
+
+# PostgreSQL 15 to 19 are supported.  C11, without PostgreSQL's C90-era
+# warning about declarations in the middle of a block.
+override CFLAGS += -std=gnu11 -Wno-declaration-after-statement
+
+# Build and test in containers against each supported version.
+PG_VERSIONS ?= 15 16 17 18 19
+.PHONY: test-containers
+test-containers:
+	for v in $(PG_VERSIONS); do test/in-container.sh $$v || exit 1; done

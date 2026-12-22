@@ -1,0 +1,20 @@
+# PostgreSQL built from source with assertions, AddressSanitizer and UBSan.
+FROM docker.io/library/debian:trixie
+ARG PG_VERSION=18.4
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
+    build-essential flex bison perl curl ca-certificates bzip2 gosu >/dev/null
+RUN mkdir /pgsrc && cd /pgsrc && \
+    url=https://ftp.postgresql.org/pub/source/v$PG_VERSION/postgresql-$PG_VERSION.tar.bz2 && \
+    curl -fsSLO "$url" && curl -fsSL "$url.sha256" | sha256sum -c - && \
+    tar -xjf postgresql-$PG_VERSION.tar.bz2 && cd postgresql-$PG_VERSION && \
+    ./configure --prefix=/usr/local/pgsql --enable-cassert --enable-debug \
+        --without-icu --without-readline --without-zlib \
+        CFLAGS="-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined" \
+        LDFLAGS="-fsanitize=address,undefined" >/dev/null && \
+    ASAN_OPTIONS=detect_leaks=0 make -s -j"$(nproc)" >/dev/null && \
+    make -s install >/dev/null && make -s -C contrib/pg_prewarm install >/dev/null && \
+    rm -rf /pgsrc && id postgres >/dev/null 2>&1 || useradd -m postgres
+ENV PATH=/usr/local/pgsql/bin:$PATH
+# Leaks: PostgreSQL's programs leak by design, and a report makes them exit 1.
+# Use-after-return: it moves locals off the stack, so the stack depth check fails.
+ENV ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0
