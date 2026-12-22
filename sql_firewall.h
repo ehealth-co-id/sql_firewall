@@ -12,7 +12,12 @@
 
 #include "postgres.h"
 
+#include "lib/stringinfo.h"
+#include "nodes/parsenodes.h"
+#include "nodes/plannodes.h"
 #include "port/atomics.h"
+
+#define FW_DIGEST_LEN	32		/* SHA-256 */
 
 typedef enum FwMode
 {
@@ -22,18 +27,22 @@ typedef enum FwMode
 	FW_MODE_ENFORCING
 } FwMode;
 
+typedef enum FwKind
+{
+	FW_KIND_QUERY,
+	FW_KIND_UTILITY
+} FwKind;
+
 /*
  * Identity of a rule.  The struct is hashed as raw bytes, so initialize it
- * with fw_key_init() to keep padding zeroed.
+ * with fw_key_init().
  */
 typedef struct FwKey
 {
 	Oid			userid;
 	Oid			dbid;
-	uint64		queryid;		/* core query ID, or hash of utility text */
-	uint64		relhash;		/* referenced relations (PostgreSQL 16+) */
-	uint32		utility;		/* 1 for utility statements */
-	uint32		padding;
+	uint32		kind;
+	uint8		digest[FW_DIGEST_LEN];
 } FwKey;
 
 typedef struct FwEntry
@@ -48,6 +57,7 @@ typedef struct FwEntry
 extern int	fw_mode;
 extern int	fw_max_rules;
 extern int	fw_query_size;
+extern char *fw_sensitive_functions;
 
 /* store.c */
 extern void fw_store_shmem_request(void);
@@ -68,17 +78,27 @@ extern void fw_reset_counts(void);
 
 /* normalize.c */
 extern char *fw_normalize(const char *query);
+extern void fw_put_tokens(StringInfo out, const char *query);
+
+/* fingerprint.c */
+extern bool fw_fingerprint_query(const Query *query, uint8 *digest);
+extern bool fw_fingerprint_utility(const Node *stmt, const char *statement,
+								   uint8 *digest);
+extern void fw_sha256(const char *data, int len, uint8 *digest);
+
+/* plancarry.c */
+extern void fw_plan_attach(PlannedStmt *pstmt, const uint8 *digest);
+extern bool fw_plan_fetch(const PlannedStmt *pstmt, uint8 *digest);
 
 static inline void
-fw_key_init(FwKey *key, Oid userid, Oid dbid, uint64 queryid,
-			uint64 relhash, bool utility)
+fw_key_init(FwKey *key, Oid userid, Oid dbid, FwKind kind,
+			const uint8 *digest)
 {
 	memset(key, 0, sizeof(*key));
 	key->userid = userid;
 	key->dbid = dbid;
-	key->queryid = queryid;
-	key->relhash = relhash;
-	key->utility = utility ? 1 : 0;
+	key->kind = kind;
+	memcpy(key->digest, digest, FW_DIGEST_LEN);
 }
 
 #endif							/* SQL_FIREWALL_H */

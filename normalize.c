@@ -3,7 +3,7 @@
  * normalize.c
  *		Replace literal constants with '?' in the query text kept for display.
  *
- * Rules are matched by ID, never by this text.
+ * Also the canonical token stream that identifies utility statements.
  *
  * Copyright (c) 2015, Uptime Technologies, LLC
  *
@@ -15,6 +15,7 @@
 
 #include "lib/stringinfo.h"
 #include "parser/scanner.h"
+#include "parser/scansup.h"
 
 #include "sql_firewall.h"
 
@@ -68,4 +69,54 @@ fw_normalize(const char *query)
 
 	appendStringInfoString(&out, query + copied);
 	return out.data;
+}
+
+static void
+put_token(StringInfo out, char kind, const char *text)
+{
+	int			len = strlen(text);
+
+	appendStringInfoChar(out, kind);
+	appendBinaryStringInfo(out, (const char *) &len, sizeof(len));
+	appendBinaryStringInfo(out, text, len);
+}
+
+/*
+ * Append the statement's tokens, literals included.  Whitespace and comments
+ * are dropped and unquoted words are folded to lower case.
+ */
+void
+fw_put_tokens(StringInfo out, const char *query)
+{
+	core_yyscan_t scanner;
+	core_yy_extra_type extra;
+	core_YYSTYPE value;
+	YYLTYPE		location;
+
+	scanner = scanner_init(query, &extra, &ScanKeywords, ScanKeywordTokens);
+#if PG_VERSION_NUM < 190000
+	extra.escape_string_warning = false;
+#endif
+
+	while (core_yylex(&value, &location, scanner) != 0)
+	{
+		const char *s = extra.scanbuf + location;
+
+		if (isdigit((unsigned char) s[0]) ||
+			(s[0] == '.' && isdigit((unsigned char) s[1])))
+			put_token(out, 'n', s);
+		else if (is_literal(s))
+		{
+			/* the decoded string, plus the prefix of a bit string */
+			char		kind = pg_tolower((unsigned char) s[0]);
+
+			put_token(out, kind == 'b' || kind == 'x' ? kind : 's', value.str);
+		}
+		else if (s[0] == '"' || s[0] == '$' ||
+				 ((s[0] == 'u' || s[0] == 'U') && s[1] == '&' && s[2] == '"'))
+			put_token(out, 'q', s);
+		else
+			put_token(out, 'w', downcase_identifier(s, strlen(s), false, false));
+	}
+	scanner_finish(scanner);
 }

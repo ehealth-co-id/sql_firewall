@@ -14,9 +14,8 @@ LANGUAGE C;
 CREATE FUNCTION sql_firewall_statements(IN showtext boolean,
     OUT userid oid,
     OUT dbid oid,
-    OUT queryid bigint,
-    OUT relhash bigint,
     OUT is_utility boolean,
+    OUT digest bytea,
     OUT query text,
     OUT calls bigint
 )
@@ -52,8 +51,8 @@ CREATE VIEW sql_firewall.sql_firewall_stat AS
 GRANT SELECT ON sql_firewall.sql_firewall_stat TO PUBLIC;
 
 -- Restore exported rules.  See README for the COPY based export and import.
-CREATE FUNCTION sql_firewall_add_rule(userid oid, dbid oid, queryid bigint,
-    relhash bigint, is_utility boolean, query text, calls bigint)
+CREATE FUNCTION sql_firewall_add_rule(userid oid, dbid oid,
+    is_utility boolean, digest bytea, query text, calls bigint)
 RETURNS boolean
 AS 'MODULE_PATHNAME'
 LANGUAGE C STRICT;
@@ -66,5 +65,5 @@ LANGUAGE C;
 -- Don't want this to be available to non-superusers.
 REVOKE ALL ON FUNCTION sql_firewall_reset() FROM PUBLIC;
 REVOKE ALL ON FUNCTION sql_firewall_stat_reset() FROM PUBLIC;
-REVOKE ALL ON FUNCTION sql_firewall_add_rule(oid, oid, bigint, bigint, boolean, text, bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION sql_firewall_add_rule(oid, oid, boolean, bytea, text, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION sql_firewall_save_rules() FROM PUBLIC;

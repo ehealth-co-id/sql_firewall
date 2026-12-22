@@ -126,12 +126,9 @@ blocked 'enforce: COPY out' -U app -c 'COPY secrets TO STDOUT'
 mode disabled
 sql -c 'ALTER ROLE app SET compute_query_id = off' >/dev/null
 mode enforcing
-blocked 'enforce: compute_query_id off' -U app -c 'SELECT v FROM public_data WHERE id = 1'
+allowed 'enforce: works without compute_query_id' -U app -c 'SELECT v FROM public_data WHERE id = 1'
 mode disabled
 sql -c 'ALTER ROLE app RESET compute_query_id' >/dev/null
-mode enforcing
-if grep -q 'compute_query_id is off' /tmp/server.log; then ok 'reason is logged'
-else not_ok 'reason is logged' 'not in server log'; fi
 
 mode permissive
 out=$(sql -U app -c 'SELECT * FROM secrets WHERE id = 1')
@@ -144,15 +141,15 @@ equals 'constants are hidden' \
 	"$(sql -c "SELECT query FROM sql_firewall.sql_firewall_statements WHERE query LIKE 'SELECT v FROM public_data WHERE%'")" \
 	'SELECT v FROM public_data WHERE id = ?'
 
-rules='SELECT userid, dbid, queryid, relhash, is_utility, query, calls FROM sql_firewall.sql_firewall_statements'
+rules='SELECT userid, dbid, is_utility, digest, query, calls FROM sql_firewall.sql_firewall_statements'
 count=$(sql -c "SELECT count(*) FROM ($rules) r")
 sql -c "COPY ($rules) TO '/tmp/rules.csv' (FORMAT csv)" >/dev/null
 sql -c 'SELECT sql_firewall_reset()' >/dev/null
 equals 'reset' "$(sql -c "SELECT count(*) FROM ($rules) r")" 0
 sql <<SQL >/dev/null
-CREATE TABLE saved (userid oid, dbid oid, queryid bigint, relhash bigint, is_utility boolean, query text, calls bigint);
+CREATE TABLE saved (userid oid, dbid oid, is_utility boolean, digest bytea, query text, calls bigint);
 COPY saved FROM '/tmp/rules.csv' (FORMAT csv);
-SELECT sql_firewall_add_rule(userid, dbid, queryid, relhash, is_utility, query, calls) FROM saved;
+SELECT sql_firewall_add_rule(userid, dbid, is_utility, digest, query, calls) FROM saved;
 SELECT sql_firewall_save_rules();
 SQL
 equals 'export and import' "$(sql -c "SELECT count(*) FROM ($rules) r")" "$count"
@@ -167,6 +164,85 @@ allowed 'saved rules survive a crash' -U app -c 'SELECT v FROM public_data WHERE
 mode learning
 out=$(sql -c 'SELECT sql_firewall_reset()')
 case $out in *'disable mode'*) ok 'change rules only when disabled' ;; *) not_ok 'change rules only when disabled' "$out" ;; esac
+# Identity: what one rule does and does not cover.
+mode disabled
+sql <<'SQL' >/dev/null || exit 1
+SELECT sql_firewall_reset();
+CREATE TABLE items (id int, v text);
+CREATE TABLE other.items (id int, v text);
+CREATE SEQUENCE a; CREATE SEQUENCE b;
+CREATE VIEW items_view AS SELECT v FROM items;
+GRANT ALL ON items, other.items, items_view TO app;
+GRANT USAGE ON SEQUENCE a, b TO app;
+GRANT pg_read_server_files TO app;
+GRANT EXECUTE ON FUNCTION pg_read_file(text) TO app;
+SQL
+# learn_then_check NAME allowed|blocked LEARNED CHECKED
+checks=$(mktemp)
+pair() { printf '%s|%s|%s|%s\n' "$1" "$2" "$3" "$4" >>"$checks"; }
+pair 'constant'            allowed 'SELECT v FROM items WHERE id = 1'            'SELECT v FROM items WHERE id = 2'
+pair 'alias'               allowed 'SELECT v FROM items WHERE id = 1'            'select t.v as x from items t where t.id = 3'
+pair 'operand order'       allowed "SELECT v FROM items WHERE id = 1 AND v = 'x'" "SELECT v FROM items WHERE v = 'y' AND id = 2"
+pair 'IN list length'      allowed 'SELECT v FROM items WHERE id IN (1,2)'       'SELECT v FROM items WHERE id IN (1,2,3,4)'
+pair 'VALUES rows'         allowed "INSERT INTO items VALUES (1,'a'),(2,'b')"    "INSERT INTO items VALUES (3,'c'),(4,'d'),(5,'e')"
+pair 'LIMIT value'         allowed 'SELECT v FROM items LIMIT 1'                 'SELECT v FROM items LIMIT 1000000'
+pair 'tautology'           blocked 'SELECT v FROM items WHERE id = 7'            'SELECT v FROM items WHERE id = 7 OR 1 = 1'
+pair 'boolean constant'    blocked 'SELECT v FROM items WHERE true'              'SELECT v FROM items WHERE false'
+pair 'ORDER BY position'   blocked 'SELECT id, v FROM items ORDER BY 1'          'SELECT id, v FROM items ORDER BY 2'
+pair 'sort direction'      blocked 'SELECT v FROM items ORDER BY id'             'SELECT v FROM items ORDER BY id DESC'
+pair 'regclass constant'   blocked "SELECT nextval('a')"                         "SELECT nextval('b')"
+pair 'sensitive call'      blocked "SELECT pg_read_file('PG_VERSION')"           "SELECT pg_read_file('postgresql.conf')"
+pair 'VALUES bypass'       blocked "SELECT pg_read_file(f) FROM (VALUES ('PG_VERSION')) x(f)" "SELECT pg_read_file(f) FROM (VALUES ('postgresql.conf')) x(f)"
+pair 'text to regclass'    blocked "SELECT 'a'::text::regclass"                  "SELECT 'b'::text::regclass"
+pair 'set_config'          blocked "SELECT set_config('app.user', '1', false)"   "SELECT set_config('app.user', '2', false)"
+pair 'other schema'        blocked 'SELECT id FROM items'                        'SELECT id FROM other.items'
+pair 'view'                blocked 'SELECT v FROM items_view'                    'SELECT v FROM items'
+pair 'SET application_name' allowed "SET application_name = 'a1'"                "SET application_name = 'a2'"
+pair 'SET value'           blocked "SET work_mem = '1MB'"                        "SET work_mem = '2MB'"
+pair 'SET ROLE'            blocked 'SET ROLE app'                                'SET ROLE postgres'
+pair 'utility spacing'     allowed 'SHOW server_version'                         'show  /* x */ SERVER_VERSION'
+pair 'savepoint name'      allowed 'BEGIN; SAVEPOINT s1; ROLLBACK'               'BEGIN; SAVEPOINT s2; ROLLBACK'
+pair 'EXPLAIN constant'    allowed 'EXPLAIN SELECT v FROM items WHERE id = 1'    'EXPLAIN SELECT v FROM items WHERE id = 9'
+pair 'EXPLAIN options'     blocked 'EXPLAIN SELECT v FROM items'                 'EXPLAIN ANALYZE SELECT v FROM items'
+pair 'cursor name'         allowed 'BEGIN; DECLARE c1 CURSOR FOR SELECT v FROM items WHERE id = 1; FETCH ALL IN c1; COMMIT' 'BEGIN; DECLARE c1 CURSOR FOR SELECT v FROM items WHERE id = 2; FETCH ALL IN c1; COMMIT'
+pair 'temp table'          allowed 'CREATE TEMP TABLE tt (id int); SELECT * FROM tt' 'CREATE TEMP TABLE tt (id int); SELECT * FROM tt'
+pair 'MERGE'               allowed 'MERGE INTO items t USING other.items s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v)' 'MERGE INTO items x USING other.items y ON x.id = y.id WHEN MATCHED THEN UPDATE SET v = y.v WHEN NOT MATCHED THEN INSERT VALUES (y.id, y.v)'
+pair 'updated column'      blocked 'UPDATE items SET v = v WHERE id = 1'         'UPDATE items SET id = id WHERE id = 1'
+pair 'CTE and window'      allowed 'WITH q AS (SELECT id, v FROM items WHERE id > 0) SELECT id, count(*) OVER (PARTITION BY v ORDER BY id) FROM q UNION SELECT 1, 2 GROUP BY 1, 2' 'WITH r AS (SELECT id, v FROM items WHERE id > 5) SELECT id, count(*) OVER (PARTITION BY v ORDER BY id) FROM r UNION SELECT 3, 4 GROUP BY 1, 2'
+# each statement of a batch is sent on its own, so that all are checked
+run_batch() {
+	printf '%s\n' "$1" | sed 's/; /;\n/g' | psql -X -q -At -U app -v ON_ERROR_STOP=1 2>&1
+}
+mode learning
+while IFS='|' read -r name want learned checked; do
+	out=$(run_batch "$learned") || not_ok "identity, learn: $name" "$out"
+done <"$checks"
+mode enforcing
+while IFS='|' read -r name want learned checked; do
+	if out=$(run_batch "$checked"); then got=allowed
+	elif echo "$out" | grep -q 'Prohibited'; then got=blocked
+	else got=$out; fi
+	equals "identity: $name" "$got" "$want"
+done <"$checks"
+blocked 'identity: changed search_path' -U app -c 'SET search_path = other' -c 'SELECT v FROM items WHERE id = 1'
+mode disabled
+sql -c 'ALTER ROLE app SET search_path = other' >/dev/null
+mode enforcing
+blocked 'identity: same text, other search_path' -U app -c 'SELECT v FROM items WHERE id = 1'
+mode disabled
+sql -c 'ALTER ROLE app RESET search_path' >/dev/null
+# A session that planned while the firewall was off must be planned again.
+open_session=$( {
+	echo 'PREPARE o AS SELECT v FROM items WHERE id = 1;'
+	echo 'SET plan_cache_mode = force_generic_plan;'
+	echo 'EXECUTE o;'
+	echo "\\! echo \"sql_firewall.firewall = 'enforcing'\" > $PGDATA/mode.conf; pg_ctl reload -s; sleep 1"
+	echo 'SELECT 1 AS tick;'
+	echo 'EXECUTE o;'
+} | psql -X -q -At -U app 2>&1 )
+# only the unlearned statement in between is rejected
+equals 'plan made while disabled' "$(echo "$open_session" | grep -c 'Prohibited') $(echo "$open_session" | grep -c 'fingerprint')" '1 0'
+
 pg_ctl stop -s -m fast
 
 # Without preload the functions must report an error, not crash.

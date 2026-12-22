@@ -15,10 +15,13 @@
 #include "miscadmin.h"
 #include "utils/builtins.h"
 #include "utils/tuplestore.h"
+#if PG_VERSION_NUM >= 160000
+#include "varatt.h"
+#endif
 
 #include "sql_firewall.h"
 
-#define STATEMENTS_COLS 7
+#define STATEMENTS_COLS 6
 
 PG_FUNCTION_INFO_V1(sql_firewall_statements);
 PG_FUNCTION_INFO_V1(sql_firewall_add_rule);
@@ -65,21 +68,28 @@ put_statement(FwEntry *entry, void *arg)
 
 	values[0] = ObjectIdGetDatum(entry->key.userid);
 	values[1] = ObjectIdGetDatum(entry->key.dbid);
-	values[2] = Int64GetDatum((int64) entry->key.queryid);
-	values[3] = Int64GetDatum((int64) entry->key.relhash);
-	values[4] = BoolGetDatum(entry->key.utility != 0);
-	nulls[2] = nulls[3] = !visible;
+	values[2] = BoolGetDatum(entry->key.kind == FW_KIND_UTILITY);
+	if (visible)
+	{
+		bytea	   *digest = palloc(VARHDRSZ + FW_DIGEST_LEN);
+
+		SET_VARSIZE(digest, VARHDRSZ + FW_DIGEST_LEN);
+		memcpy(VARDATA(digest), entry->key.digest, FW_DIGEST_LEN);
+		values[3] = PointerGetDatum(digest);
+	}
+	else
+		nulls[3] = true;
 
 	if (!state->showtext)
-		nulls[5] = true;
+		nulls[4] = true;
 	else if (!visible)
-		values[5] = CStringGetTextDatum("<insufficient privilege>");
+		values[4] = CStringGetTextDatum("<insufficient privilege>");
 	else
-		values[5] = CStringGetTextDatum(pg_any_to_server(entry->query,
+		values[4] = CStringGetTextDatum(pg_any_to_server(entry->query,
 														 strlen(entry->query),
 														 entry->encoding));
 
-	values[6] = Int64GetDatum((int64) pg_atomic_read_u64(&entry->calls));
+	values[5] = Int64GetDatum((int64) pg_atomic_read_u64(&entry->calls));
 
 	tuplestore_putvalues(state->rsinfo->setResult, state->rsinfo->setDesc,
 						 values, nulls);
@@ -107,7 +117,8 @@ Datum
 sql_firewall_add_rule(PG_FUNCTION_ARGS)
 {
 	FwKey		key;
-	int64		calls = PG_GETARG_INT64(6);
+	bytea	   *digest = PG_GETARG_BYTEA_PP(3);
+	int64		calls = PG_GETARG_INT64(5);
 
 	require_rule_admin("sql_firewall_add_rule");
 
@@ -115,13 +126,17 @@ sql_firewall_add_rule(PG_FUNCTION_ARGS)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("calls must not be negative")));
+	if (VARSIZE_ANY_EXHDR(digest) != FW_DIGEST_LEN)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("digest must be %d bytes", FW_DIGEST_LEN)));
 
 	fw_key_init(&key, PG_GETARG_OID(0), PG_GETARG_OID(1),
-				(uint64) PG_GETARG_INT64(2), (uint64) PG_GETARG_INT64(3),
-				PG_GETARG_BOOL(4));
+				PG_GETARG_BOOL(2) ? FW_KIND_UTILITY : FW_KIND_QUERY,
+				(const uint8 *) VARDATA_ANY(digest));
 
 	PG_RETURN_BOOL(fw_store_add(&key,
-								text_to_cstring(PG_GETARG_TEXT_PP(5)),
+								text_to_cstring(PG_GETARG_TEXT_PP(4)),
 								GetDatabaseEncoding(), calls));
 }
 

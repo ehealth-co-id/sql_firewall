@@ -27,7 +27,7 @@
 
 #define FW_FILE			PGSTAT_STAT_PERMANENT_DIRECTORY "/sql_firewall.stat"
 #define FW_TEMP_FILE	FW_FILE ".tmp"
-#define FW_FILE_MAGIC	0x46570001
+#define FW_FILE_MAGIC	0x46570002
 
 typedef struct FwShared
 {
@@ -39,7 +39,7 @@ typedef struct FwShared
 typedef struct FwFileHeader
 {
 	uint32		magic;
-	uint32		pg_major;		/* query IDs change between major versions */
+	uint32		pg_major;		/* query trees change between major versions */
 	uint64		warnings;
 	uint64		errors;
 	uint32		count;

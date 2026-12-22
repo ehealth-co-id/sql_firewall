@@ -1,5 +1,5 @@
 MODULE_big = sql_firewall
-OBJS = sql_firewall.o store.o normalize.o functions.o
+OBJS = sql_firewall.o store.o normalize.o functions.o fingerprint.o plancarry.o
 
 EXTENSION = sql_firewall
 DATA = sql_firewall--1.0.sql
