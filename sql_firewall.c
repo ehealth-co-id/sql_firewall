@@ -63,7 +63,7 @@ static ProcessUtility_hook_type prev_ProcessUtility = NULL;
  * A statement that has no rule: warn or fail, depending on the mode.
  */
 static void
-reject(const FwKey *key, const char *reason)
+reject(const FwKey *key, const char *reason, const char *statement)
 {
 	bool		enforcing = (fw_mode == FW_MODE_ENFORCING);
 
@@ -75,9 +75,10 @@ reject(const FwKey *key, const char *reason)
 	ereport(enforcing ? ERROR : WARNING,
 			(errcode(ERRCODE_S_R_E_PROHIBITED_SQL_STATEMENT_ATTEMPTED),
 			 errmsg("Prohibited SQL statement"),
-			 errdetail_log("%s: user %u, database %u, query ID " INT64_FORMAT,
+			 errdetail_log("%s: user %u, database %u, query ID " INT64_FORMAT
+						   ": %s",
 						   reason, key->userid, key->dbid,
-						   (int64) key->queryid)));
+						   (int64) key->queryid, fw_normalize(statement))));
 }
 
 /* Copy one statement out of a possibly multi-statement source string. */
@@ -111,7 +112,7 @@ check_statement(const FwKey *key, const char *statement)
 					(errmsg("Number of queries exceeded the <sql_firewall.max> limit.")));
 	}
 	else
-		reject(key, "no matching rule");
+		reject(key, "no matching rule", statement);
 }
 
 /*
@@ -145,8 +146,11 @@ static void
 check_query(QueryDesc *queryDesc)
 {
 	PlannedStmt *pstmt = queryDesc->plannedstmt;
+	char	   *statement;
 	FwKey		key;
 
+	statement = statement_text(queryDesc->sourceText, pstmt->stmt_location,
+							   pstmt->stmt_len);
 	fw_key_init(&key, GetUserId(), MyDatabaseId, (uint64) pstmt->queryId,
 				relation_hash(pstmt), false);
 
@@ -154,7 +158,7 @@ check_query(QueryDesc *queryDesc)
 	if (!IsQueryIdEnabled())
 	{
 		if (fw_mode != FW_MODE_LEARNING)
-			reject(&key, "compute_query_id is off");
+			reject(&key, "compute_query_id is off", statement);
 		else
 			ereport(WARNING,
 					(errmsg("sql_firewall cannot learn while compute_query_id is off")));
@@ -169,13 +173,11 @@ check_query(QueryDesc *queryDesc)
 		 * covered by the checked statement that runs them.
 		 */
 		if (nested_level == 0 && fw_mode != FW_MODE_LEARNING)
-			reject(&key, "statement has no query ID");
+			reject(&key, "statement has no query ID", statement);
 		return;
 	}
 
-	check_statement(&key, statement_text(queryDesc->sourceText,
-										 pstmt->stmt_location,
-										 pstmt->stmt_len));
+	check_statement(&key, statement);
 }
 
 static void
@@ -243,6 +245,23 @@ fw_ExecutorFinish(QueryDesc *queryDesc)
 	PG_END_TRY();
 }
 
+/*
+ * EXECUTE is checked when the prepared plan starts, but its arguments are
+ * evaluated before that.  Only arguments that run no code need no rule.
+ */
+static bool
+has_only_plain_arguments(ExecuteStmt *stmt)
+{
+	ListCell   *lc;
+
+	foreach(lc, stmt->params)
+	{
+		if (!IsA(lfirst(lc), A_Const) && !IsA(lfirst(lc), ParamRef))
+			return false;
+	}
+	return true;
+}
+
 static void
 fw_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 				  bool readOnlyTree, ProcessUtilityContext context,
@@ -252,13 +271,14 @@ fw_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 	Node	   *parsetree = pstmt->utilityStmt;
 
 	/*
-	 * EXECUTE is checked when the prepared plan starts, so PREPARE and
-	 * DEALLOCATE need no rule either.  Subcommands are part of a statement
-	 * that was already checked.
+	 * The prepared plan is checked when it starts, so PREPARE, DEALLOCATE and
+	 * a plain EXECUTE need no rule.  Subcommands are part of a statement that
+	 * was already checked.
 	 */
 	if (fw_mode != FW_MODE_DISABLED && !creating_extension &&
 		context != PROCESS_UTILITY_SUBCOMMAND &&
-		!IsA(parsetree, ExecuteStmt) &&
+		!(IsA(parsetree, ExecuteStmt) &&
+		  has_only_plain_arguments((ExecuteStmt *) parsetree)) &&
 		!IsA(parsetree, PrepareStmt) &&
 		!IsA(parsetree, DeallocateStmt))
 	{

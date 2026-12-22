@@ -42,6 +42,8 @@ CREATE USER app;
 CREATE TABLE public_data (id int, v text);
 CREATE TABLE secrets (id int, v text);
 CREATE TABLE empty_table (id int);
+CREATE SEQUENCE args;
+GRANT USAGE ON SEQUENCE args TO app;
 CREATE SCHEMA other;
 CREATE TABLE other.public_data (id int, v text);
 CREATE TABLE parted (id int, v text) PARTITION BY RANGE (id);
@@ -82,6 +84,10 @@ prepare_and_run() {
 		-c 'PREPARE p(int) AS SELECT v FROM parted WHERE id = $1' -c "EXECUTE p($2)"
 }
 prepare_and_run custom 1 >/dev/null
+with_argument() {	# argument
+	sql -U app -c 'PREPARE a(bigint) AS SELECT $1' -c "EXECUTE a($1)"
+}
+with_argument 1 >/dev/null
 sql -U app -c 'SET plan_cache_mode = force_generic_plan' >/dev/null
 
 mode enforcing
@@ -95,6 +101,11 @@ for plan in custom generic; do
 	if out=$(prepare_and_run $plan 15); then ok "enforce: prepared, $plan plan"
 	else not_ok "enforce: prepared, $plan plan" "$out"; fi
 done
+equals 'enforce: EXECUTE with a constant' "$(with_argument 7)" 7
+out=$(with_argument "nextval('args')")
+case $out in *'Prohibited SQL statement'*) ok 'enforce: EXECUTE with a function call' ;;
+	*) not_ok 'enforce: EXECUTE with a function call' "$out" ;; esac
+equals 'rejected SQL is logged' "$(grep -c 'EXECUTE a(nextval(?))' /tmp/server.log | head -c 1)" 1
 blocked 'enforce: unknown column' -U app -c 'SELECT id FROM public_data'
 blocked 'enforce: tautology' -U app -c 'SELECT v FROM public_data WHERE id = 1 OR 1 = 1'
 blocked 'enforce: same alias, other table' -U app -c 'SELECT * FROM secrets t'
@@ -127,6 +138,7 @@ out=$(sql -U app -c 'SELECT * FROM secrets WHERE id = 1')
 equals 'permissive: one warning and the row' "$(echo "$out" | grep -c 'WARNING') $(echo "$out" | grep -cx '1|s')" '1 1'
 
 mode disabled
+equals 'sequence never advanced' "$(sql -c 'SELECT is_called FROM args')" f
 equals 'error counter counts' "$(sql -c 'SELECT sql_error > 5, sql_warning FROM sql_firewall.sql_firewall_stat')" 't|1'
 equals 'constants are hidden' \
 	"$(sql -c "SELECT query FROM sql_firewall.sql_firewall_statements WHERE query LIKE 'SELECT v FROM public_data WHERE%'")" \
@@ -148,7 +160,9 @@ equals 'export and import' "$(sql -c "SELECT count(*) FROM ($rules) r")" "$count
 mode enforcing
 restart
 allowed 'rules survive restart' -U app -c 'SELECT v FROM public_data WHERE id = 2'
-pg_ctl stop -s -m immediate && pg_ctl start -s -w -l /tmp/server.log
+kill -9 "$(head -n 1 "$PGDATA/postmaster.pid")"
+sleep 2
+pg_ctl start -s -w -l /tmp/server.log
 allowed 'saved rules survive a crash' -U app -c 'SELECT v FROM public_data WHERE id = 3'
 mode learning
 out=$(sql -c 'SELECT sql_firewall_reset()')

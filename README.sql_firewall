@@ -51,6 +51,11 @@ Limitations
 
 * Constants are not part of a query ID. A rule for
   "SELECT nextval('a')" also allows "SELECT nextval('b')".
+  A learned "SELECT pg_read_file('x')" allows reading any file the role
+  may read. Don't learn such statements, and revoke these functions from
+  application users.
+* EXECUTE needs a rule of its own, matched by its exact text, if an
+  argument is not a constant or a parameter.
 * The check happens when execution starts, after planning.
 * The body of a SQL function written with BEGIN ATOMIC is not checked
   separately; the rule for the statement calling it covers it.
