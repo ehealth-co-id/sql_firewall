@@ -107,6 +107,9 @@ extern void fw_wal_init(void);
 extern bool fw_change_rules(FwChange change, const FwKey *key,
 							const char *query, int encoding);
 
+/* deny.c */
+extern void fw_deny_init(void);
+
 /* normalize.c */
 extern char *fw_normalize(const char *query);
 extern void fw_put_tokens(StringInfo out, const char *query);

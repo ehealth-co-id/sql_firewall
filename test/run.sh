@@ -355,6 +355,53 @@ open_session=$( {
 # only the unlearned statement in between is rejected
 equals 'plan made while disabled' "$(echo "$open_session" | grep -c 'Prohibited') $(echo "$open_session" | grep -c 'fingerprint')" '1 0'
 
+
+# The function deny list holds in learning mode too.
+mode disabled
+sql <<'SQL' >/dev/null || exit 1
+CREATE FUNCTION d_sql() RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 41';
+CREATE FUNCTION d_set() RETURNS SETOF int LANGUAGE sql STABLE AS 'SELECT 42';
+CREATE FUNCTION d_wrapper() RETURNS text LANGUAGE plpgsql AS $$BEGIN RETURN pg_read_file('PG_VERSION'); END$$;
+CREATE FUNCTION d_trigger() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN new; END$$;
+CREATE TABLE d_table (id int);
+CREATE TRIGGER d BEFORE INSERT ON d_table FOR EACH ROW EXECUTE FUNCTION d_trigger();
+CREATE VIEW d_view AS SELECT d_sql() AS x;
+GRANT ALL ON d_table, d_view TO app;
+ALTER ROLE app SET sql_firewall.denied_functions = 'pg_read_file, public.d_sql, d_set, d_trigger, lo_creat, lo_open';
+SQL
+mode learning
+denied() {	# name, psql args...
+	name=$1; shift
+	if out=$(sql -U app "$@"); then not_ok "deny: $name" "was allowed: $out"
+	elif echo "$out" | grep -q 'Prohibited function call'; then ok "deny: $name"
+	else not_ok "deny: $name" "$out"; fi
+}
+denied 'built-in' -c "SELECT length(pg_read_file('PG_VERSION'))"
+denied 'inside a function' -c 'SELECT d_wrapper()'
+denied 'inlined SQL function' -c 'SELECT d_sql()'
+denied 'inlined set function' -c 'SELECT * FROM d_set()'
+denied 'through a view' -c 'SELECT x FROM d_view'
+denied 'trigger function' -c 'INSERT INTO d_table VALUES (1)'
+echo hi >/tmp/large
+if out=$(sql -U app -c '\lo_import /tmp/large'); then not_ok 'deny: fast-path call' "$out"; else ok 'deny: fast-path call'; fi
+# A call inside a function is only seen once the statement runs, so only the
+# statements that name a denied function themselves stay unlearned.
+equals 'deny: a denied statement is not learned' "$(rule approved 'SELECT length(pg_read_file(?))')$(rule approved 'SELECT * FROM d_set()')" 00
+if grep -q 'Function pg_catalog.pg_read_file(pg_catalog.text) ([0-9]*) is in sql_firewall.denied_functions for role "app"' /tmp/server.log
+then ok 'deny: the log names the function and role'; else not_ok 'deny: the log names the function and role' 'not found'; fi
+allowed 'deny: superuser is not listed' -c "SELECT pg_read_file('PG_VERSION')"
+out=$(sql -U app -c "SET sql_firewall.denied_functions = ''")
+case $out in *'permission denied'*) ok 'deny: only superusers change the list' ;; *) not_ok 'deny: only superusers change the list' "$out" ;; esac
+# A plan that inlined the function before it was listed must be made again.
+out=$(sql -c 'PREPARE d AS SELECT * FROM d_set()' -c 'SET plan_cache_mode = force_generic_plan' \
+	-c 'EXECUTE d' -c "SET sql_firewall.denied_functions = 'd_set'" -c 'EXECUTE d')
+case $out in *'42'*'Prohibited function call'*) ok 'deny: cached plan' ;; *) not_ok 'deny: cached plan' "$out" ;; esac
+mode permissive
+out=$(sql -U app -c 'INSERT INTO d_table SELECT generate_series(1, 5)')
+equals 'deny: permissive warns once' "$(echo "$out" | grep -c 'Prohibited function call')" 1
+mode disabled
+allowed 'deny: off when disabled' -U app -c "SELECT pg_read_file('PG_VERSION')"
+
 pg_ctl stop -s -m fast
 
 # Without preload the functions must report an error, not crash.

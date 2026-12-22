@@ -437,9 +437,10 @@ _PG_init(void)
 							   PGC_SIGHUP, GUC_LIST_INPUT,
 							   check_sensitive_functions,
 							   assign_sensitive_functions, NULL);
-	MarkGUCPrefixReserved("sql_firewall");
 
+	fw_deny_init();
 	fw_wal_init();
+	MarkGUCPrefixReserved("sql_firewall");
 
 	prev_shmem_request_hook = shmem_request_hook;
 	shmem_request_hook = fw_shmem_request;
