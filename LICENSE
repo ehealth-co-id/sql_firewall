@@ -1,7 +1,8 @@
 SQL Firewall Extension for PostgreSQL
 
+Portions Copyright (c) 2026, eHealth.co.id (Aksara Digital Indonesia, PT)
 Portions Copyright (c) 2015, Uptime Technologies, LLC
-Portions Copyright (c) 1996-2015, PostgreSQL Global Development Group
+Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
 Portions Copyright (c) 1994, The Regents of the University of California
 
 Permission to use, copy, modify, and distribute this software and its

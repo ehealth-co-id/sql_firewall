@@ -3,8 +3,9 @@
  * normalize.c
  *		Replace literal constants with '?' in the query text kept for display.
  *
- * Rules are matched by ID, never by this text.
+ * Also the canonical token stream that identifies utility statements.
  *
+ * Copyright (c) 2026, eHealth.co.id (Aksara Digital Indonesia, PT)
  * Copyright (c) 2015, Uptime Technologies, LLC
  *
  *-------------------------------------------------------------------------
@@ -15,6 +16,7 @@
 
 #include "lib/stringinfo.h"
 #include "parser/scanner.h"
+#include "parser/scansup.h"
 
 #include "sql_firewall.h"
 
@@ -68,4 +70,108 @@ fw_normalize(const char *query)
 
 	appendStringInfoString(&out, query + copied);
 	return out.data;
+}
+
+static void
+put_token(StringInfo out, char kind, const char *text)
+{
+	int			len = strlen(text);
+
+	appendStringInfoChar(out, kind);
+	appendBinaryStringInfo(out, (const char *) &len, sizeof(len));
+	appendBinaryStringInfo(out, text, len);
+}
+
+/* A quoted identifier or a parameter: kept as written. */
+static bool
+is_verbatim(const char *s)
+{
+	return s[0] == '"' || s[0] == '$' ||
+		((s[0] == 'u' || s[0] == 'U') && s[1] == '&' && s[2] == '"');
+}
+
+/*
+ * Is the name a temporary schema or table as PostgreSQL generates them, such as
+ * pg_temp_3 or pg_temp_16416_2?  REFRESH MATERIALIZED VIEW CONCURRENTLY uses
+ * these, and they differ between sessions and views.
+ */
+bool
+fw_is_generated_temp_name(const char *name)
+{
+	const char *p;
+
+	if (strncmp(name, "pg_temp_", 8) != 0)
+		return false;
+	p = name + 8;
+	for (int part = 0; part < 2; part++)
+	{
+		if (!isdigit((unsigned char) *p))
+			return false;
+		while (isdigit((unsigned char) *p))
+			p++;
+		if (*p != '_')
+			break;
+		p++;
+	}
+	return *p == '\0';
+}
+
+/*
+ * A word token, with generated names in a temporary schema made alike.  Only
+ * PostgreSQL can create a schema whose name starts with pg_, so *in_temp says
+ * that the previous word was one.
+ */
+static void
+put_word(StringInfo out, const char *word, bool qualifies, bool *in_temp)
+{
+	bool		generated = fw_is_generated_temp_name(word);
+
+	if (generated && (qualifies || *in_temp))
+		put_token(out, 'w', "pg_temp_N");
+	else
+		put_token(out, 'w', word);
+	*in_temp = generated && qualifies;
+}
+
+/*
+ * Append the statement's tokens, literals included.  Whitespace and comments
+ * are dropped and unquoted words are folded to lower case.
+ */
+void
+fw_put_tokens(StringInfo out, const char *query)
+{
+	core_yyscan_t scanner;
+	core_yy_extra_type extra;
+	core_YYSTYPE value;
+	YYLTYPE		location;
+	bool		in_temp = false;
+
+	scanner = scanner_init(query, &extra, &ScanKeywords, ScanKeywordTokens);
+#if PG_VERSION_NUM < 190000
+	extra.escape_string_warning = false;
+#endif
+
+	while (core_yylex(&value, &location, scanner) != 0)
+	{
+		const char *s = extra.scanbuf + location;
+
+		if (isdigit((unsigned char) s[0]) ||
+			(s[0] == '.' && isdigit((unsigned char) s[1])))
+			put_token(out, 'n', s);
+		else if (is_literal(s))
+		{
+			/* the decoded string, plus the prefix of a bit string */
+			char		kind = pg_tolower((unsigned char) s[0]);
+
+			put_token(out, kind == 'b' || kind == 'x' ? kind : 's', value.str);
+		}
+		else if (is_verbatim(s))
+			put_token(out, 'q', s);
+		else if (strcmp(s, ".") == 0)
+			put_token(out, 'w', s);		/* keeps in_temp */
+		else
+			put_word(out, downcase_identifier(s, strlen(s), false, false),
+					 query[location + strlen(s)] == '.', &in_temp);
+	}
+	scanner_finish(scanner);
 }

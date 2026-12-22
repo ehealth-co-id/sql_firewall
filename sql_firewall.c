@@ -4,8 +4,11 @@
  *		Module setup, hooks and the allow/block decision.
  *
  * Statements are checked before they run: optimizable statements in
- * ExecutorStart, utility statements in ProcessUtility.
+ * ExecutorStart, utility statements in ProcessUtility.  An optimizable
+ * statement is fingerprinted when it is planned, and the plan carries the
+ * digest to ExecutorStart.
  *
+ * Copyright (c) 2026, eHealth.co.id (Aksara Digital Indonesia, PT)
  * Copyright (c) 2015, Uptime Technologies, LLC
  *
  *-------------------------------------------------------------------------
@@ -16,20 +19,22 @@
 
 #include "access/parallel.h"
 #include "access/xact.h"
+#include "access/xlog.h"
+#include "commands/dbcommands.h"
 #include "commands/extension.h"
-#include "common/hashfn.h"
 #include "executor/executor.h"
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
+#include "optimizer/planner.h"
 #include "parser/scansup.h"
 #include "storage/ipc.h"
 #include "tcop/utility.h"
+#include "utils/builtins.h"
 #include "utils/guc.h"
-#if PG_VERSION_NUM >= 160000
-#include "nodes/queryjumble.h"
-#else
-#include "utils/queryjumble.h"
-#endif
+#include "utils/lsyscache.h"
+#include "utils/memutils.h"
+#include "utils/plancache.h"
+#include "utils/varlena.h"
 
 #include "sql_firewall.h"
 
@@ -37,9 +42,16 @@ PG_MODULE_MAGIC;
 
 void		_PG_init(void);
 
+bool		fw_log_decisions = false;
 int			fw_mode = FW_MODE_DISABLED;
 int			fw_max_rules = 5000;
 int			fw_query_size = 1024;
+char	   *fw_sensitive_functions = NULL;
+
+#define DEFAULT_SENSITIVE_FUNCTIONS \
+	"pg_read_file,pg_read_binary_file,pg_stat_file,pg_ls_dir,lo_import," \
+	"lo_export,set_config,current_setting,pg_terminate_backend," \
+	"pg_cancel_backend,dblink,dblink_exec,dblink_connect"
 
 static const struct config_enum_entry mode_options[] = {
 	{"disabled", FW_MODE_DISABLED, false},
@@ -49,44 +61,37 @@ static const struct config_enum_entry mode_options[] = {
 	{NULL, 0, false}
 };
 
-/* Depth of ExecutorRun, ExecutorFinish and ProcessUtility calls */
-static int	nested_level = 0;
-
 static shmem_request_hook_type prev_shmem_request_hook = NULL;
 static shmem_startup_hook_type prev_shmem_startup_hook = NULL;
+static planner_hook_type prev_planner = NULL;
 static ExecutorStart_hook_type prev_ExecutorStart = NULL;
-static ExecutorRun_hook_type prev_ExecutorRun = NULL;
-static ExecutorFinish_hook_type prev_ExecutorFinish = NULL;
 static ProcessUtility_hook_type prev_ProcessUtility = NULL;
 
-/*
- * A statement that has no rule: warn or fail, depending on the mode.
- */
-static void
-reject(const FwKey *key, const char *reason)
+/* A statement as it appears in a possibly multi-statement source string. */
+typedef struct Statement
 {
-	bool		enforcing = (fw_mode == FW_MODE_ENFORCING);
+	const char *source;
+	int			location;
+	int			len;
+} Statement;
 
-	if (enforcing)
-		fw_count_error();
-	else
-		fw_count_warning();
+/* What to remember about a statement once it has passed the other checks. */
+typedef struct Record
+{
+	FwKey		key;
+	char	   *query;			/* NULL if there is nothing to record */
+} Record;
 
-	ereport(enforcing ? ERROR : WARNING,
-			(errcode(ERRCODE_S_R_E_PROHIBITED_SQL_STATEMENT_ATTEMPTED),
-			 errmsg("Prohibited SQL statement"),
-			 errdetail_log("%s: user %u, database %u, query ID " INT64_FORMAT,
-						   reason, key->userid, key->dbid,
-						   (int64) key->queryid)));
-}
-
-/* Copy one statement out of a possibly multi-statement source string. */
+/* Copy one statement out of its source string. */
 static char *
-statement_text(const char *source, int location, int len)
+statement_text(const Statement *statement)
 {
-	if (location > 0)
-		source += location;
-	if (location < 0 || len <= 0)
+	const char *source = statement->source;
+	int			len = statement->len;
+
+	if (statement->location > 0)
+		source += statement->location;
+	if (statement->location < 0 || len <= 0)
 		len = strlen(source);
 
 	while (len > 0 && scanner_isspace(*source))
@@ -98,149 +103,270 @@ statement_text(const char *source, int location, int len)
 }
 
 static void
-check_statement(const FwKey *key, const char *statement)
+make_key(FwKey *key, FwKind kind, const uint8 *digest)
 {
-	if (fw_store_touch(key))
-		return;
+	char	   *dbname = get_database_name(MyDatabaseId);
 
-	if (fw_mode == FW_MODE_LEARNING)
-	{
-		if (!fw_store_add(key, fw_normalize(statement),
-						  GetDatabaseEncoding(), 1))
-			ereport(WARNING,
-					(errmsg("Number of queries exceeded the <sql_firewall.max> limit.")));
-	}
-	else
-		reject(key, "no matching rule");
+	if (dbname == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_UNDEFINED_DATABASE),
+				 errmsg("sql_firewall could not find the name of database %u",
+						MyDatabaseId)));
+
+	memset(key, 0, sizeof(*key));
+	namestrcpy(&key->dbname, dbname);
+	namestrcpy(&key->rolename, GetUserNameFromId(GetUserId(), false));
+	key->kind = kind;
+	memcpy(key->digest, digest, FW_DIGEST_LEN);
 }
 
 /*
- * From PostgreSQL 18 the core query ID identifies a table only by the name or
- * alias used in the query, so add the OIDs of the relations it reads or
- * writes.  permInfos lists those, without partitions or inheritance children.
+ * Report something the firewall forbids: an error when enforcing, otherwise a
+ * warning, counted either way.  The client learns only the message.
  */
-static uint64
-relation_hash(const PlannedStmt *pstmt)
+void
+fw_violation(const char *message, const char *detail_log)
 {
-#if PG_VERSION_NUM >= 160000
-	int			n = 0;
-	Oid		   *relids;
-	ListCell   *lc;
+	bool		permissive = (fw_mode == FW_MODE_PERMISSIVE);
 
-	if (pstmt->permInfos == NIL)
-		return 0;
+	if (permissive)
+		fw_count_warning();
+	else
+		fw_count_error();
 
-	relids = palloc(list_length(pstmt->permInfos) * sizeof(Oid));
-	foreach(lc, pstmt->permInfos)
-		relids[n++] = lfirst_node(RTEPermissionInfo, lc)->relid;
+	ereport(permissive ? WARNING : ERROR,
+			(errcode(ERRCODE_S_R_E_PROHIBITED_SQL_STATEMENT_ATTEMPTED),
+			 errmsg("%s", message),
+			 errdetail_log("%s", detail_log)));
+}
 
-	return hash_bytes_extended((const unsigned char *) relids,
-							   n * sizeof(Oid), 0);
+/*
+ * A statement that has no rule: warn or fail, depending on the mode.  The
+ * client learns nothing but that; the server log says the rest.
+ */
+static void
+reject(const char *reason, FwKind kind, const FwKey *key, const char *text)
+{
+	char	   *rule = "";
+
+	if (key)
+	{
+		char		hex[FW_DIGEST_LEN * 2 + 1];
+
+		for (int i = 0; i < FW_DIGEST_LEN; i++)
+			sprintf(hex + i * 2, "%02x", key->digest[i]);
+		rule = psprintf(". To allow it: SELECT sql_firewall_approve(%s, %s, '\\x%s')",
+						quote_literal_cstr(NameStr(key->dbname)),
+						quote_literal_cstr(NameStr(key->rolename)), hex);
+	}
+
+	fw_violation("Prohibited SQL statement",
+				 psprintf("%s: role \"%s\" (%u), database \"%s\" (%u), %s statement%s. Statement: %s",
+						  reason, GetUserNameFromId(GetUserId(), false),
+						  GetUserId(), get_database_name(MyDatabaseId),
+						  MyDatabaseId,
+						  kind == FW_KIND_UTILITY ? "utility" : "optimizable",
+						  rule, fw_normalize(text)));
+}
+
+/*
+ * sql_firewall.log_decisions: one line per check, to learn why a statement did
+ * or didn't match a rule.  Constants are removed from the statement.
+ */
+static void
+log_decision(const char *decision, FwKind kind, const uint8 *digest,
+			 const Statement *statement)
+{
+	char		hex[FW_DIGEST_LEN * 2 + 1] = "-";
+	char	   *text;
+
+	if (!fw_log_decisions)
+		return;
+	if (digest)
+		for (int i = 0; i < FW_DIGEST_LEN; i++)
+			sprintf(hex + i * 2, "%02x", digest[i]);
+	text = pstrdup(fw_normalize(statement_text(statement)));
+	for (char *p = text; *p; p++)
+		if (*p == '\n' || *p == '\r')
+			*p = ' ';
+
+	ereport(LOG,
+			(errmsg("sql_firewall decision: %s, %s, digest %s: %s", decision,
+					kind == FW_KIND_UTILITY ? "utility" : "query", hex, text),
+			 errhidestmt(true),
+			 errhidecontext(true)));
+}
+
+/*
+ * Decide about a statement before it runs; digest is NULL if it has none.
+ * The text is copied only if there is no rule.  In learning and permissive
+ * mode *record says what to remember after PostgreSQL has accepted it.
+ */
+static void
+check_statement(FwKind kind, const uint8 *digest, const Statement *statement,
+				Record *record)
+{
+	MemoryContext old;
+	char	   *text;
+
+	record->query = NULL;
+
+	if (digest == NULL)
+	{
+		log_decision("no fingerprint", kind, NULL, statement);
+		text = statement_text(statement);
+		if (fw_mode == FW_MODE_LEARNING)
+			ereport(WARNING,
+					(errmsg("sql_firewall cannot learn this statement"),
+					 errdetail("It could not be fingerprinted; the server log says why."),
+					 errdetail_log("It could not be fingerprinted. Role \"%s\", database \"%s\". Statement: %s",
+								   GetUserNameFromId(GetUserId(), false),
+								   get_database_name(MyDatabaseId),
+								   fw_normalize(text))));
+		else
+			reject("statement has no fingerprint", kind, NULL, text);
+		return;
+	}
+
+	make_key(&record->key, kind, digest);
+	if (fw_store_allows(&record->key))
+	{
+		log_decision("allowed", kind, digest, statement);
+		return;
+	}
+	log_decision("no rule", kind, digest, statement);
+
+	text = statement_text(statement);
+
+	/* an enforced rejection never gets further, so note it now */
+	if (fw_mode == FW_MODE_ENFORCING)
+		fw_store_add_pending(&record->key, fw_normalize(text),
+							 GetDatabaseEncoding());
+	if (fw_mode != FW_MODE_LEARNING)
+		reject("no matching rule", kind, &record->key, text);
+
+	/* this has to outlive the statement's own transaction, for VACUUM */
+	old = MemoryContextSwitchTo(PortalContext ? PortalContext :
+								CurrentMemoryContext);
+	record->query = pstrdup(fw_normalize(text));
+	MemoryContextSwitchTo(old);
+}
+
+/* Runs after the statement got through; needs no catalog access. */
+static void
+remember(const Record *record)
+{
+	if (record->query == NULL)
+		return;
+
+	/* a standby can't write rules */
+	if (fw_mode != FW_MODE_LEARNING || RecoveryInProgress())
+		fw_store_add_pending(&record->key, record->query,
+							 GetDatabaseEncoding());
+	else if (!fw_change_rules(FW_CHANGE_ADD, &record->key, record->query,
+							  GetDatabaseEncoding()))
+		ereport(WARNING,
+				(errmsg("sql_firewall cannot learn more than %d rules",
+						fw_max_rules),
+				 errdetail_log("Not learned for role \"%s\", database \"%s\": %s",
+							   NameStr(record->key.rolename),
+							   NameStr(record->key.dbname), record->query),
+				 errhint("Raise sql_firewall.max and restart, or delete unused rules.")));
+}
+
+static bool
+is_active(void)
+{
+	return fw_mode != FW_MODE_DISABLED && !creating_extension &&
+		!IsParallelWorker();
+}
+
+static PlannedStmt *
+#if PG_VERSION_NUM >= 190000
+fw_planner(Query *parse, const char *query_string, int cursorOptions,
+		   ParamListInfo boundParams, ExplainState *es)
 #else
-	return 0;					/* the core query ID already covers this */
+fw_planner(Query *parse, const char *query_string, int cursorOptions,
+		   ParamListInfo boundParams)
 #endif
+{
+	uint8		digest[FW_DIGEST_LEN];
+	bool		fingerprinted = false;
+	PlannedStmt *result;
+
+	/* before planning, which scribbles on the query */
+	if (is_active())
+		fingerprinted = fw_fingerprint_query(parse, digest);
+
+#if PG_VERSION_NUM >= 190000
+	if (prev_planner)
+		result = prev_planner(parse, query_string, cursorOptions, boundParams,
+							  es);
+	else
+		result = standard_planner(parse, query_string, cursorOptions,
+								  boundParams, es);
+#else
+	if (prev_planner)
+		result = prev_planner(parse, query_string, cursorOptions, boundParams);
+	else
+		result = standard_planner(parse, query_string, cursorOptions,
+								  boundParams);
+#endif
+
+	if (fingerprinted)
+		fw_plan_attach(result, digest);
+	return result;
 }
 
 static void
-check_query(QueryDesc *queryDesc)
+check_query(QueryDesc *queryDesc, Record *record)
 {
 	PlannedStmt *pstmt = queryDesc->plannedstmt;
-	FwKey		key;
+	uint8		digest[FW_DIGEST_LEN];
+	Statement	statement = {queryDesc->sourceText, pstmt->stmt_location,
+	pstmt->stmt_len};
 
-	fw_key_init(&key, GetUserId(), MyDatabaseId, (uint64) pstmt->queryId,
-				relation_hash(pstmt), false);
-
-	/* Without query IDs nothing can be matched, so fail closed. */
-	if (!IsQueryIdEnabled())
-	{
-		if (fw_mode != FW_MODE_LEARNING)
-			reject(&key, "compute_query_id is off");
-		else
-			ereport(WARNING,
-					(errmsg("sql_firewall cannot learn while compute_query_id is off")));
-		return;
-	}
-
-	if (pstmt->queryId == 0)
-	{
-		/*
-		 * Queries stored already parsed never get an ID: the body of a
-		 * BEGIN ATOMIC function, or the query of CREATE TABLE AS.  They are
-		 * covered by the checked statement that runs them.
-		 */
-		if (nested_level == 0 && fw_mode != FW_MODE_LEARNING)
-			reject(&key, "statement has no query ID");
-		return;
-	}
-
-	check_statement(&key, statement_text(queryDesc->sourceText,
-										 pstmt->stmt_location,
-										 pstmt->stmt_len));
+	check_statement(FW_KIND_QUERY,
+					fw_plan_fetch(pstmt, digest) ? digest : NULL,
+					&statement, record);
 }
 
 static void
 fw_ExecutorStart(QueryDesc *queryDesc, int eflags)
 {
+	Record		record = {0};
+
 	/*
 	 * Parallel workers run a plan the leader already checked.  EXPLAIN without
 	 * ANALYZE executes nothing and was checked as a utility statement.
 	 */
-	if (fw_mode != FW_MODE_DISABLED && !IsParallelWorker() &&
-		!creating_extension && !(eflags & EXEC_FLAG_EXPLAIN_ONLY))
-		check_query(queryDesc);
+	if (is_active() && !(eflags & EXEC_FLAG_EXPLAIN_ONLY))
+		check_query(queryDesc, &record);
 
 	if (prev_ExecutorStart)
 		prev_ExecutorStart(queryDesc, eflags);
 	else
 		standard_ExecutorStart(queryDesc, eflags);
+
+	/* permissions have been checked by now */
+	remember(&record);
 }
 
-static void
-#if PG_VERSION_NUM >= 180000
-fw_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
-#else
-fw_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count,
-			   bool execute_once)
-#endif
+/*
+ * EXECUTE is checked when the prepared plan starts, but its arguments are
+ * evaluated before that.  Only arguments that run no code need no rule.
+ */
+static bool
+has_only_plain_arguments(ExecuteStmt *stmt)
 {
-	nested_level++;
-	PG_TRY();
-	{
-#if PG_VERSION_NUM >= 180000
-		if (prev_ExecutorRun)
-			prev_ExecutorRun(queryDesc, direction, count);
-		else
-			standard_ExecutorRun(queryDesc, direction, count);
-#else
-		if (prev_ExecutorRun)
-			prev_ExecutorRun(queryDesc, direction, count, execute_once);
-		else
-			standard_ExecutorRun(queryDesc, direction, count, execute_once);
-#endif
-	}
-	PG_FINALLY();
-	{
-		nested_level--;
-	}
-	PG_END_TRY();
-}
+	ListCell   *lc;
 
-static void
-fw_ExecutorFinish(QueryDesc *queryDesc)
-{
-	nested_level++;
-	PG_TRY();
+	foreach(lc, stmt->params)
 	{
-		if (prev_ExecutorFinish)
-			prev_ExecutorFinish(queryDesc);
-		else
-			standard_ExecutorFinish(queryDesc);
+		if (!IsA(lfirst(lc), A_Const) && !IsA(lfirst(lc), ParamRef))
+			return false;
 	}
-	PG_FINALLY();
-	{
-		nested_level--;
-	}
-	PG_END_TRY();
+	return true;
 }
 
 static void
@@ -250,45 +376,41 @@ fw_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 				  DestReceiver *dest, QueryCompletion *qc)
 {
 	Node	   *parsetree = pstmt->utilityStmt;
+	Record		record = {0};
 
 	/*
-	 * EXECUTE is checked when the prepared plan starts, so PREPARE and
-	 * DEALLOCATE need no rule either.  Subcommands are part of a statement
-	 * that was already checked.
+	 * The prepared plan is checked when it starts, so PREPARE, DEALLOCATE and
+	 * a plain EXECUTE need no rule.  Subcommands are part of a statement that
+	 * was already checked.  In an aborted transaction only statements that
+	 * end it can run, and the catalogs can't be read.
 	 */
-	if (fw_mode != FW_MODE_DISABLED && !creating_extension &&
+	if (is_active() &&
 		context != PROCESS_UTILITY_SUBCOMMAND &&
-		!IsA(parsetree, ExecuteStmt) &&
+		!IsAbortedTransactionBlockState() &&
+		!(IsA(parsetree, ExecuteStmt) &&
+		  has_only_plain_arguments((ExecuteStmt *) parsetree)) &&
 		!IsA(parsetree, PrepareStmt) &&
 		!IsA(parsetree, DeallocateStmt))
 	{
-		char	   *statement = statement_text(queryString,
-											   pstmt->stmt_location,
-											   pstmt->stmt_len);
-		FwKey		key;
+		Statement	statement = {queryString, pstmt->stmt_location,
+		pstmt->stmt_len};
+		uint8		digest[FW_DIGEST_LEN];
+		bool		known = fw_fingerprint_utility(parsetree,
+												   statement_text(&statement),
+												   digest);
 
-		fw_key_init(&key, GetUserId(), MyDatabaseId,
-					hash_bytes_extended((const unsigned char *) statement,
-										strlen(statement), 0),
-					0, true);
-		check_statement(&key, statement);
+		check_statement(FW_KIND_UTILITY, known ? digest : NULL, &statement,
+						&record);
 	}
 
-	nested_level++;
-	PG_TRY();
-	{
-		if (prev_ProcessUtility)
-			prev_ProcessUtility(pstmt, queryString, readOnlyTree, context,
+	if (prev_ProcessUtility)
+		prev_ProcessUtility(pstmt, queryString, readOnlyTree, context,
+							params, queryEnv, dest, qc);
+	else
+		standard_ProcessUtility(pstmt, queryString, readOnlyTree, context,
 								params, queryEnv, dest, qc);
-		else
-			standard_ProcessUtility(pstmt, queryString, readOnlyTree, context,
-									params, queryEnv, dest, qc);
-	}
-	PG_FINALLY();
-	{
-		nested_level--;
-	}
-	PG_END_TRY();
+
+	remember(&record);
 }
 
 static void
@@ -307,6 +429,37 @@ fw_shmem_startup(void)
 	fw_store_shmem_startup();
 }
 
+/*
+ * Plans made while disabled carry no digest, and the sensitive functions change
+ * what a digest is.  Plan again after either setting changes.
+ */
+static void
+assign_mode(int newval, void *extra)
+{
+	if (newval != fw_mode)
+		ResetPlanCache();
+}
+
+static void
+assign_sensitive_functions(const char *newval, void *extra)
+{
+	if (fw_sensitive_functions && strcmp(newval, fw_sensitive_functions) != 0)
+		ResetPlanCache();
+}
+
+static bool
+check_sensitive_functions(char **newval, void **extra, GucSource source)
+{
+	char	   *names = pstrdup(*newval);
+	List	   *list;
+	bool		ok = SplitIdentifierString(names, ',', &list);
+
+	pfree(names);
+	if (!ok)
+		GUC_check_errdetail("Expected a comma-separated list of function names.");
+	return ok;
+}
+
 void
 _PG_init(void)
 {
@@ -316,6 +469,11 @@ _PG_init(void)
 	 */
 	if (!process_shared_preload_libraries_in_progress)
 		return;
+
+	DefineCustomBoolVariable("sql_firewall.log_decisions",
+							 "Logs every check, with the statement's digest.",
+							 NULL, &fw_log_decisions, false,
+							 PGC_SUSET, 0, NULL, NULL, NULL);
 
 	DefineCustomIntVariable("sql_firewall.max",
 							"Sets the maximum number of rules.",
@@ -331,21 +489,27 @@ _PG_init(void)
 							 "Sets the SQL firewall mode.",
 							 NULL, &fw_mode,
 							 FW_MODE_DISABLED, mode_options,
-							 PGC_SIGHUP, 0, NULL, NULL, NULL);
-	MarkGUCPrefixReserved("sql_firewall");
+							 PGC_SUSET, 0, NULL, assign_mode, NULL);
+	DefineCustomStringVariable("sql_firewall.sensitive_functions",
+							   "Statements calling these functions are matched with their constants.",
+							   NULL, &fw_sensitive_functions,
+							   DEFAULT_SENSITIVE_FUNCTIONS,
+							   PGC_SIGHUP, GUC_LIST_INPUT,
+							   check_sensitive_functions,
+							   assign_sensitive_functions, NULL);
 
-	EnableQueryId();
+	fw_deny_init();
+	fw_wal_init();
+	MarkGUCPrefixReserved("sql_firewall");
 
 	prev_shmem_request_hook = shmem_request_hook;
 	shmem_request_hook = fw_shmem_request;
 	prev_shmem_startup_hook = shmem_startup_hook;
 	shmem_startup_hook = fw_shmem_startup;
+	prev_planner = planner_hook;
+	planner_hook = fw_planner;
 	prev_ExecutorStart = ExecutorStart_hook;
 	ExecutorStart_hook = fw_ExecutorStart;
-	prev_ExecutorRun = ExecutorRun_hook;
-	ExecutorRun_hook = fw_ExecutorRun;
-	prev_ExecutorFinish = ExecutorFinish_hook;
-	ExecutorFinish_hook = fw_ExecutorFinish;
 	prev_ProcessUtility = ProcessUtility_hook;
 	ProcessUtility_hook = fw_ProcessUtility;
 }

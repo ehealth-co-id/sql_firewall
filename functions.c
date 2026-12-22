@@ -3,6 +3,7 @@
  * functions.c
  *		SQL-callable functions.
  *
+ * Copyright (c) 2026, eHealth.co.id (Aksara Digital Indonesia, PT)
  * Copyright (c) 2015, Uptime Technologies, LLC
  *
  *-------------------------------------------------------------------------
@@ -15,60 +16,67 @@
 #include "miscadmin.h"
 #include "utils/builtins.h"
 #include "utils/tuplestore.h"
+#if PG_VERSION_NUM >= 160000
+#include "varatt.h"
+#endif
 
 #include "sql_firewall.h"
 
-#define STATEMENTS_COLS 7
+#define RULES_COLS 7
 
-PG_FUNCTION_INFO_V1(sql_firewall_statements);
-PG_FUNCTION_INFO_V1(sql_firewall_add_rule);
-PG_FUNCTION_INFO_V1(sql_firewall_save_rules);
+PG_FUNCTION_INFO_V1(sql_firewall_rules);
+PG_FUNCTION_INFO_V1(sql_firewall_approve);
+PG_FUNCTION_INFO_V1(sql_firewall_delete);
 PG_FUNCTION_INFO_V1(sql_firewall_reset);
 PG_FUNCTION_INFO_V1(sql_firewall_stat_warning_count);
 PG_FUNCTION_INFO_V1(sql_firewall_stat_error_count);
 PG_FUNCTION_INFO_V1(sql_firewall_stat_reset);
 
-typedef struct StatementsState
+typedef struct RulesState
 {
 	ReturnSetInfo *rsinfo;
 	bool		showtext;
 	bool		is_superuser;
-	Oid			userid;
-} StatementsState;
+	char	   *rolename;
+} RulesState;
 
-/* Changing rules is for superusers, with the firewall disabled. */
 static void
-require_rule_admin(const char *function)
+require_superuser(const char *function)
 {
 	fw_require_loaded();
 
 	if (!superuser())
 		ereport(ERROR,
 				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
-				 errmsg("must be superuser to use %s", function)));
-
-	if (fw_mode != FW_MODE_DISABLED)
-		ereport(ERROR,
-				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
-				 errmsg("%s() is available only under the disable mode",
-						function)));
+				 errmsg("must be superuser to use %s", function),
+				 errdetail("The current role is \"%s\".",
+						   GetUserNameFromId(GetUserId(), false))));
 }
 
 static void
-put_statement(FwEntry *entry, void *arg)
+put_rule(FwEntry *entry, void *arg)
 {
-	StatementsState *state = arg;
-	Datum		values[STATEMENTS_COLS] = {0};
-	bool		nulls[STATEMENTS_COLS] = {false};
+	RulesState *state = arg;
+	Datum		values[RULES_COLS] = {0};
+	bool		nulls[RULES_COLS] = {false};
 	bool		visible = state->is_superuser ||
-		entry->key.userid == state->userid;
+		strcmp(NameStr(entry->key.rolename), state->rolename) == 0;
 
-	values[0] = ObjectIdGetDatum(entry->key.userid);
-	values[1] = ObjectIdGetDatum(entry->key.dbid);
-	values[2] = Int64GetDatum((int64) entry->key.queryid);
-	values[3] = Int64GetDatum((int64) entry->key.relhash);
-	values[4] = BoolGetDatum(entry->key.utility != 0);
-	nulls[2] = nulls[3] = !visible;
+	values[0] = NameGetDatum(&entry->key.dbname);
+	values[1] = NameGetDatum(&entry->key.rolename);
+	values[2] = CStringGetTextDatum(entry->key.kind == FW_KIND_UTILITY ?
+									"utility" : "query");
+	if (visible)
+	{
+		bytea	   *digest = palloc(VARHDRSZ + FW_DIGEST_LEN);
+
+		SET_VARSIZE(digest, VARHDRSZ + FW_DIGEST_LEN);
+		memcpy(VARDATA(digest), entry->key.digest, FW_DIGEST_LEN);
+		values[3] = PointerGetDatum(digest);
+	}
+	else
+		nulls[3] = true;
+	values[4] = CStringGetTextDatum(entry->approved ? "approved" : "pending");
 
 	if (!state->showtext)
 		nulls[5] = true;
@@ -86,9 +94,9 @@ put_statement(FwEntry *entry, void *arg)
 }
 
 Datum
-sql_firewall_statements(PG_FUNCTION_ARGS)
+sql_firewall_rules(PG_FUNCTION_ARGS)
 {
-	StatementsState state;
+	RulesState	state;
 
 	fw_require_loaded();
 	InitMaterializedSRF(fcinfo, 0);
@@ -96,52 +104,99 @@ sql_firewall_statements(PG_FUNCTION_ARGS)
 	state.rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 	state.showtext = PG_GETARG_BOOL(0);
 	state.is_superuser = superuser();
-	state.userid = GetUserId();
-	fw_store_foreach(put_statement, &state);
+	state.rolename = GetUserNameFromId(GetUserId(), false);
+	fw_store_foreach(put_rule, &state);
 
 	return (Datum) 0;
 }
 
-/* Restore one exported rule. */
-Datum
-sql_firewall_add_rule(PG_FUNCTION_ARGS)
+/* The key named by (database, role, digest) arguments, with kind zero. */
+static void
+key_from_arguments(FunctionCallInfo fcinfo, FwKey *key)
 {
-	FwKey		key;
-	int64		calls = PG_GETARG_INT64(6);
+	bytea	   *digest = PG_GETARG_BYTEA_PP(2);
 
-	require_rule_admin("sql_firewall_add_rule");
-
-	if (calls < 0)
+	if (VARSIZE_ANY_EXHDR(digest) != FW_DIGEST_LEN)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("calls must not be negative")));
+				 errmsg("digest must be %d bytes, not %d", FW_DIGEST_LEN,
+						(int) VARSIZE_ANY_EXHDR(digest)),
+				 errhint("Copy it from the digest column of sql_firewall.sql_firewall_statements.")));
 
-	fw_key_init(&key, PG_GETARG_OID(0), PG_GETARG_OID(1),
-				(uint64) PG_GETARG_INT64(2), (uint64) PG_GETARG_INT64(3),
-				PG_GETARG_BOOL(4));
-
-	PG_RETURN_BOOL(fw_store_add(&key,
-								text_to_cstring(PG_GETARG_TEXT_PP(5)),
-								GetDatabaseEncoding(), calls));
+	memset(key, 0, sizeof(*key));
+	namestrcpy(&key->dbname, NameStr(*PG_GETARG_NAME(0)));
+	namestrcpy(&key->rolename, NameStr(*PG_GETARG_NAME(1)));
+	memcpy(key->digest, VARDATA_ANY(digest), FW_DIGEST_LEN);
 }
 
+/* Approve a pending rule.  Returns false if it already was. */
 Datum
-sql_firewall_save_rules(PG_FUNCTION_ARGS)
+sql_firewall_approve(PG_FUNCTION_ARGS)
 {
-	fw_require_loaded();
-	if (!superuser())
-		ereport(ERROR,
-				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
-				 errmsg("must be superuser to use sql_firewall_save_rules")));
-	fw_store_save();
-	PG_RETURN_VOID();
+	FwKey		key;
+
+	require_superuser("sql_firewall_approve");
+	key_from_arguments(fcinfo, &key);
+
+	for (key.kind = FW_KIND_QUERY; key.kind <= FW_KIND_UTILITY; key.kind++)
+	{
+		bool		approved;
+		char	   *query;
+		int			encoding;
+
+		if (!fw_store_find(&key, &approved, &query, &encoding))
+			continue;
+		if (approved)
+			PG_RETURN_BOOL(false);
+		if (!fw_change_rules(FW_CHANGE_ADD, &key, query, encoding))
+			ereport(ERROR,
+					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					 errmsg("sql_firewall cannot hold more than %d rules",
+							fw_max_rules),
+					 errhint("Raise sql_firewall.max and restart, or delete unused rules.")));
+		PG_RETURN_BOOL(true);
+	}
+
+	ereport(ERROR,
+			(errcode(ERRCODE_NO_DATA_FOUND),
+			 errmsg("sql_firewall has no rule with that digest for role \"%s\" in database \"%s\"",
+					NameStr(key.rolename), NameStr(key.dbname)),
+			 errhint("Pending rules are lost on restart; run the statement again.")));
+	PG_RETURN_BOOL(false);
+}
+
+/* Delete a rule, approved or pending.  Returns false if there was none. */
+Datum
+sql_firewall_delete(PG_FUNCTION_ARGS)
+{
+	FwKey		key;
+	bool		deleted = false;
+
+	require_superuser("sql_firewall_delete");
+	key_from_arguments(fcinfo, &key);
+
+	for (key.kind = FW_KIND_QUERY; key.kind <= FW_KIND_UTILITY; key.kind++)
+	{
+		bool		approved;
+
+		if (!fw_store_find(&key, &approved, NULL, NULL))
+			continue;
+		if (approved)
+			(void) fw_change_rules(FW_CHANGE_DELETE, &key, NULL, 0);
+		else
+			fw_store_remove_pending(&key);
+		deleted = true;
+	}
+
+	PG_RETURN_BOOL(deleted);
 }
 
 Datum
 sql_firewall_reset(PG_FUNCTION_ARGS)
 {
-	require_rule_admin("sql_firewall_reset");
-	fw_store_reset();
+	require_superuser("sql_firewall_reset");
+	(void) fw_change_rules(FW_CHANGE_CLEAR, NULL, NULL, 0);
+	fw_store_remove_pending(NULL);
 	PG_RETURN_VOID();
 }
 
