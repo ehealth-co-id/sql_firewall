@@ -1394,7 +1394,9 @@ put_node(Walker *c, const void *node)
 			c->unsupported = true;
 			ereport(LOG,
 					(errmsg("sql_firewall cannot fingerprint node type %d",
-							(int) nodeTag(node))));
+							(int) nodeTag(node)),
+					 errdetail("PostgreSQL %s, fingerprint version %d. A statement with this node is never allowed by a rule.",
+							   PG_VERSION, FW_ENCODING_VERSION)));
 			break;
 	}
 }
@@ -1507,7 +1509,8 @@ fw_sha256(const char *data, int len, uint8 *digest)
 		pg_cryptohash_init(hash) < 0 ||
 		pg_cryptohash_update(hash, (const uint8 *) data, len) < 0 ||
 		pg_cryptohash_final(hash, digest, FW_DIGEST_LEN) < 0)
-		elog(ERROR, "sql_firewall could not compute SHA-256");
+		elog(ERROR, "sql_firewall could not compute SHA-256 of %d bytes: %s",
+			 len, pg_cryptohash_error(hash));
 	pg_cryptohash_free(hash);
 }
 

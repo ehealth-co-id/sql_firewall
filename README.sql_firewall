@@ -19,11 +19,8 @@ sql_firewall can take one of four modes specified in
 sql_firewall.firewall parameter: "learning", "enforcing",
 "permissive" and "disabled".
 
-In the "learning" mode, sql_firewall records a rule for each statement
-that is run. A rule is identified by the user, the database and the
-query ID that PostgreSQL computes from the parse tree. On PostgreSQL 16
-and later the OIDs of the referenced relations are part of the rule as
-well. Utility statements are identified by their exact text.
+In the "learning" mode, a statement that PostgreSQL accepts (it has the
+privileges, and it runs far enough to start) becomes a rule.
 
 In the "enforcing" mode, a statement without a rule fails with an error
 before it is executed. Statements run inside functions are checked too.
@@ -31,6 +28,17 @@ before it is executed. Statements run inside functions are checked too.
 In the "permissive" mode, such a statement runs, with a warning.
 
 In the "disabled" mode, nothing is checked.
+
+A rule is identified by the database name, the role name, and a SHA-256
+digest of the statement. For SELECT, INSERT, UPDATE, DELETE and MERGE the
+digest covers the query tree after name resolution and view expansion, so
+letter case, aliases, the order of AND and OR operands, the length of an
+IN list, the number of VALUES rows and ordinary constants do not matter.
+These constants do matter: booleans, values of reg* types, and every
+constant of a statement that calls a function in
+sql_firewall.sensitive_functions or turns text into a reg* value.
+Utility statements are compared token by token, constants included;
+savepoint names and the value of SET application_name are ignored.
 
 
 Compatibility
@@ -40,45 +48,47 @@ sql_firewall supports PostgreSQL 15 to 19.
 
 Rules have to be learned again after:
 
-* upgrading from sql_firewall 0.8, whose files are not read;
-* a major PostgreSQL upgrade, because query IDs change;
-* dropping and recreating a table or function that a rule refers to,
-  or restoring the database from a dump.
+* upgrading from an earlier sql_firewall, whose files are not read;
+* a major PostgreSQL upgrade;
+* a sql_firewall release that changes the fingerprint version.
+
+Rules name objects, not OIDs, so dropping and recreating a table or
+function with the same definition keeps them valid.
 
 
 Limitations
 -----------
 
-* Constants are not part of a query ID. A rule for
-  "SELECT nextval('a')" also allows "SELECT nextval('b')".
-  A learned "SELECT pg_read_file('x')" allows reading any file the role
-  may read. Don't learn such statements, and revoke these functions from
-  application users.
-* EXECUTE needs a rule of its own, matched by its exact text, if an
-  argument is not a constant or a parameter.
-* The check happens when execution starts, after planning.
-* The body of a SQL function written with BEGIN ATOMIC is not checked
-  separately; the rule for the statement calling it covers it.
-* Function calls made through the fast-path protocol, and statements run
-  by CREATE EXTENSION, are not checked.
-* The query ID must be available. In the "enforcing" mode, statements
-  fail if compute_query_id is off.
-* The text of a rule is kept for display only, and truncated to
-  sql_firewall.query_size bytes.
+* Parameter values are never checked. A rule for
+  "SELECT pg_read_file($1)" allows any file the role may read. Block such
+  functions with sql_firewall.denied_functions.
+* A function of your own that passes its argument to a sensitive function
+  hides it. Add it to sql_firewall.sensitive_functions.
+* EXECUTE needs a rule of its own if an argument is not a constant or a
+  parameter.
+* The check happens when execution starts, after planning. Planning can
+  run IMMUTABLE functions.
+* The body of a SQL function written with BEGIN ATOMIC is checked only as
+  part of the statement calling it.
+* Function calls through the fast-path protocol, and statements run by
+  CREATE EXTENSION, need no rule. sql_firewall.denied_functions does cover
+  fast-path calls.
+* The text of a rule is kept for display only, has its constants
+  replaced, and is truncated to sql_firewall.query_size bytes.
 
 
 Installation
 ------------
 
-sql_firewall can be built as a PostgreSQL extension.
-
     $ make PG_CONFIG=$PGHOME/bin/pg_config
     $ sudo make install PG_CONFIG=$PGHOME/bin/pg_config
 
-To run the tests in containers with podman (or ENGINE=docker):
+To run the tests in containers with podman (or ENGINE=docker, or ENGINE
+with the path of wslc.exe):
 
-    $ make test-containers PG_CONFIG=$PGHOME/bin/pg_config
     $ test/in-container.sh 18     # one version, no local PostgreSQL needed
+    $ test/all.sh                 # all versions, in parallel
+    $ test/bench.sh 18            # cost of enforcing mode
 
 
 Configuration
@@ -93,87 +103,95 @@ Configuration
      $ psql mydb
      mydb=# create extension sql_firewall;
 
-sql_firewall would check all queries incoming to not only the specific
-database where the module is installed, but all the databases in the
-entire PostgreSQL cluster.
-
-Even though, the views and functions in the module would be available
-only on the installed database.
+The firewall checks every database of the cluster. The views and functions
+are available where the extension is created.
 
 
 GUC Parameters
 --------------
 
-* shared_preload_libraries
-
-  sql_firewall needs to be loaded in the shared_preload_libraries
-  parameter:
-
-     shared_preload_libraries = 'sql_firewall'
-
 * sql_firewall.firewall
 
-  sql_firewall.firewall is able to take one of the following values:
-  'disabled', 'learning', 'permissive' and 'enforcing'.
-  The default value is 'disabled'. A change takes effect on reload
-  (pg_ctl reload); no restart is needed.
+  'disabled' (default), 'learning', 'permissive' or 'enforcing'. A change
+  takes effect on reload. Superusers can also set it per role, database or
+  connection:
+
+      ALTER ROLE batch SET sql_firewall.firewall = 'disabled';
+
+  A superuser locked out in the "enforcing" mode can connect with
+  PGOPTIONS='-c sql_firewall.firewall=disabled'.
+
+* sql_firewall.denied_functions
+
+  Comma-separated function names, or schema.name, that may not be run,
+  whatever rules exist. Empty by default. It applies in every mode but
+  "disabled", and can be set per role or database by a superuser:
+
+      ALTER ROLE app SET sql_firewall.denied_functions = 'pg_read_file, lo_export';
+
+  In the "permissive" mode a listed function runs, with a warning.
+
+* sql_firewall.sensitive_functions
+
+  Functions that make every constant of the calling statement part of its
+  rule. Changing it takes effect on reload; statements using a function
+  added or removed then need new rules.
 
 * sql_firewall.max
 
-  Number of rules the SQL Firewall can hold.
-  It can take an int value between 100 and INT_MAX.
-  The default value is 5000.
-  The queries which exceed this value in the "learning" mode would never
-  be learned.
-
+  Number of approved rules, 5000 by default, at least 100. Requires a
+  restart.
 
 * sql_firewall.query_size
 
-  Bytes of query text kept for each rule. The default is 1024. Changing
-  it requires a restart.
+  Bytes of query text kept for each rule, 1024 by default. Requires a
+  restart.
 
 
 Functions
 ---------
 
-Rules are saved to disk when the server shuts down, on reset, and when
-sql_firewall_save_rules() is called. After a crash, rules learned since
-the last save are lost.
+All but the warning and error counters are superuser only.
+
+* sql_firewall_approve(dbname, rolename, digest)
+
+  Approves a pending rule. A rejected statement is kept as "pending", and
+  the server log shows the call that approves it.
+
+* sql_firewall_delete(dbname, rolename, digest)
+
+  Deletes one rule, approved or pending.
 
 * sql_firewall_reset()
 
-  Removes all rules. Superuser only, in the "disabled" mode.
+  Removes all rules.
 
 * sql_firewall_stat_reset()
 
-  Clears the warning and error counters. Superuser only.
-
-* sql_firewall_add_rule(userid, dbid, queryid, relhash, is_utility,
-  query, calls)
-
-  Restores one exported rule. Superuser only, in the "disabled" mode.
-
-* sql_firewall_save_rules()
-
-  Saves the rules now. Superuser only.
+  Clears the warning and error counters.
 
 
-Export and import
------------------
+Storage and replication
+-----------------------
 
-    COPY (SELECT userid, dbid, queryid, relhash, is_utility, query, calls
-            FROM sql_firewall.sql_firewall_statements)
-      TO '/path/to/rules.csv' (FORMAT csv);
+Approved rules are stored in $PGDATA/sql_firewall/rules and written to WAL
+whenever they change, so they survive a crash and are copied to physical
+standbys. Changes are made on the primary.
 
-    CREATE TEMP TABLE saved (userid oid, dbid oid, queryid bigint,
-        relhash bigint, is_utility boolean, query text, calls bigint);
-    COPY saved FROM '/path/to/rules.csv' (FORMAT csv);
-    SELECT sql_firewall_add_rule(userid, dbid, queryid, relhash,
-                                 is_utility, query, calls) FROM saved;
-    SELECT sql_firewall_save_rules();
+* Every standby needs sql_firewall in shared_preload_libraries. A standby
+  without it stops at the first rule change it replays.
+* Removing the library has the same effect on crash recovery: shut the
+  server down cleanly first.
+* Pending rules (at most 500) and call counts live in memory only and are
+  lost on restart.
+* Logical replication does not carry rules.
+* A rule file that is damaged, or written by another major version or
+  fingerprint version, is renamed to rules.bad and no rules are loaded.
+  Restore a good copy and restart, or learn the rules again.
 
-The rules refer to OIDs, so they can only be restored into the same
-database cluster.
+The WAL records use the resource manager ID 128, which PostgreSQL reserves
+for experiments. No other extension using it can be loaded at the same
+time. An ID of our own has to be reserved before release.
 
 
 Views
@@ -181,28 +199,15 @@ Views
 
 * sql_firewall.sql_firewall_statements
 
-  Shows the rules and their call counts, with the columns userid, dbid,
-  queryid, relhash, is_utility, query and calls. Users other than
-  superusers see the query text and IDs of their own rules only.
+  The rules, with the columns dbname, rolename, is_utility, digest, status
+  ('approved' or 'pending'), query and calls. Users other than superusers
+  see the query text and digest of their own rules only.
 
 * sql_firewall.sql_firewall_stat
 
-  sql_firewall_stat view has two counters: "sql_warning" and
-  "sql_error".
-
-  "sql_warning" shows number of executed queries with warnings in the
-  "permissive" mode.
-
-  "sql_error" shows number of prevented queries in the "enforcing"
+  "sql_warning" counts statements that ran with a warning in the
+  "permissive" mode, "sql_error" statements prevented in the "enforcing"
   mode.
-
-    postgres=# select * from sql_firewall.sql_firewall_stat;
-     sql_warning | sql_error
-    -------------+-----------
-               2 |         1
-    (1 row)
-    
-    postgres=# 
 
 
 Examples

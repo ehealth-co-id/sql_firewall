@@ -150,6 +150,8 @@ check_denied(char **newval, void **extra, GucSource source)
 	bool		ok = SplitIdentifierString(names, ',', &list);
 
 	pfree(names);
+	if (!ok)
+		GUC_check_errdetail("Expected a comma-separated list of function names.");
 	return ok;
 }
 

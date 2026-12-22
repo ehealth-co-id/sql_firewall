@@ -107,7 +107,8 @@ make_key(FwKey *key, FwKind kind, const uint8 *digest)
 
 	if (dbname == NULL)
 		ereport(ERROR,
-				(errmsg("sql_firewall could not find the name of database %u",
+				(errcode(ERRCODE_UNDEFINED_DATABASE),
+				 errmsg("sql_firewall could not find the name of database %u",
 						MyDatabaseId)));
 
 	memset(key, 0, sizeof(*key));
@@ -175,7 +176,9 @@ check_statement(FwKind kind, const uint8 *digest, const Statement *statement,
 			ereport(WARNING,
 					(errmsg("sql_firewall cannot learn this statement"),
 					 errdetail("It could not be fingerprinted; the server log says why."),
-					 errdetail_log("It could not be fingerprinted. Statement: %s",
+					 errdetail_log("It could not be fingerprinted. Role \"%s\", database \"%s\". Statement: %s",
+								   GetUserNameFromId(GetUserId(), false),
+								   get_database_name(MyDatabaseId),
 								   fw_normalize(text))));
 		else
 			reject("statement has no fingerprint", kind, NULL, text);
@@ -218,6 +221,9 @@ remember(const Record *record)
 		ereport(WARNING,
 				(errmsg("sql_firewall cannot learn more than %d rules",
 						fw_max_rules),
+				 errdetail_log("Not learned for role \"%s\", database \"%s\": %s",
+							   NameStr(record->key.rolename),
+							   NameStr(record->key.dbname), record->query),
 				 errhint("Raise sql_firewall.max and restart, or delete unused rules.")));
 }
 
@@ -402,6 +408,8 @@ check_sensitive_functions(char **newval, void **extra, GucSource source)
 	bool		ok = SplitIdentifierString(names, ',', &list);
 
 	pfree(names);
+	if (!ok)
+		GUC_check_errdetail("Expected a comma-separated list of function names.");
 	return ok;
 }
 

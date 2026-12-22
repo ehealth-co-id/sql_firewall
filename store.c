@@ -432,16 +432,22 @@ load_rules(void)
 		return;
 	}
 
-	if (fstat(fileno(file), &st) != 0 || st.st_size > (off_t) (MaxAllocSize / 2))
+	if (fstat(fileno(file), &st) != 0)
 	{
-		problem = "cannot stat it, or it is too large";
+		problem = psprintf("cannot stat it: %m");
+		data = NULL;
+	}
+	else if (st.st_size > (off_t) (MaxAllocSize / 2))
+	{
+		problem = psprintf("it is too large: %lld bytes", (long long) st.st_size);
 		data = NULL;
 	}
 	else
 	{
 		data = palloc(st.st_size + 1);
 		if (fread(data, 1, st.st_size, file) != st.st_size)
-			problem = "short read";
+			problem = psprintf("could not read %lld bytes: %m",
+							   (long long) st.st_size);
 		else
 			problem = fw_snapshot_problem(data, st.st_size);
 	}
@@ -453,7 +459,8 @@ load_rules(void)
 				(errmsg("sql_firewall cannot use rule file \"%s\": %s", FW_FILE,
 						problem),
 				 errdetail("No rules are loaded. The file is renamed to \"%s\".",
-						   FW_FILE ".bad")));
+						   FW_FILE ".bad"),
+				 errhint("Learn or approve the rules again, or restore a good copy of the file and restart.")));
 		(void) durable_rename(FW_FILE, FW_FILE ".bad", LOG);
 	}
 	else

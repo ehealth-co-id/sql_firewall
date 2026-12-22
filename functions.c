@@ -118,7 +118,8 @@ key_from_arguments(FunctionCallInfo fcinfo, FwKey *key)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("digest must be %d bytes, not %d", FW_DIGEST_LEN,
-						(int) VARSIZE_ANY_EXHDR(digest))));
+						(int) VARSIZE_ANY_EXHDR(digest)),
+				 errhint("Copy it from the digest column of sql_firewall.sql_firewall_statements.")));
 
 	memset(key, 0, sizeof(*key));
 	namestrcpy(&key->dbname, NameStr(*PG_GETARG_NAME(0)));

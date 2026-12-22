@@ -144,7 +144,8 @@ fw_redo(XLogReaderState *record)
 		ereport(LOG,
 				(errmsg("sql_firewall ignores the rule change at %X/%X: %s",
 						LSN_FORMAT_ARGS(record->ReadRecPtr), problem),
-				 errdetail("The rules stay as before.")));
+				 errdetail("The record has %d bytes. The rules stay as before.", len),
+				 errhint("Check that the sql_firewall version and PostgreSQL major version match the primary's.")));
 		return;
 	}
 
