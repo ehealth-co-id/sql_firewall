@@ -138,32 +138,144 @@ mode disabled
 equals 'sequence never advanced' "$(sql -c 'SELECT is_called FROM args')" f
 equals 'error counter counts' "$(sql -c 'SELECT sql_error > 5, sql_warning FROM sql_firewall.sql_firewall_stat')" 't|1'
 equals 'constants are hidden' \
-	"$(sql -c "SELECT query FROM sql_firewall.sql_firewall_statements WHERE query LIKE 'SELECT v FROM public_data WHERE%'")" \
+	"$(sql -c "SELECT query FROM sql_firewall.sql_firewall_statements WHERE status = 'approved' AND query LIKE 'SELECT v FROM public_data WHERE%'")" \
 	'SELECT v FROM public_data WHERE id = ?'
 
-rules='SELECT userid, dbid, is_utility, digest, query, calls FROM sql_firewall.sql_firewall_statements'
-count=$(sql -c "SELECT count(*) FROM ($rules) r")
-sql -c "COPY ($rules) TO '/tmp/rules.csv' (FORMAT csv)" >/dev/null
-sql -c 'SELECT sql_firewall_reset()' >/dev/null
-equals 'reset' "$(sql -c "SELECT count(*) FROM ($rules) r")" 0
-sql <<SQL >/dev/null
-CREATE TABLE saved (userid oid, dbid oid, is_utility boolean, digest bytea, query text, calls bigint);
-COPY saved FROM '/tmp/rules.csv' (FORMAT csv);
-SELECT sql_firewall_add_rule(userid, dbid, is_utility, digest, query, calls) FROM saved;
-SELECT sql_firewall_save_rules();
-SQL
-equals 'export and import' "$(sql -c "SELECT count(*) FROM ($rules) r")" "$count"
+# Storage and administration.
+# rule STATUS QUERY: the number of rules of app with that status and text
+rule() { sql -c "SELECT count(*) FROM sql_firewall.sql_firewall_statements WHERE rolename = 'app' AND status = '$1' AND query = '$2'"; }
+# change approve|delete QUERY
+change() { sql -c "SELECT sql_firewall_$1(dbname, rolename, digest) FROM sql_firewall.sql_firewall_statements WHERE rolename = 'app' AND query = '$2'"; }
+kill_cluster() {	# data directory: every server process at once
+	pm=$(head -n 1 "$1/postmaster.pid")
+	kill -9 "$pm" $(cat "/proc/$pm/task/$pm/children")
+	sleep 2
+}
+start() { pg_ctl start -s -w -l /tmp/server.log || { tail -20 /tmp/server.log; exit 1; }; }
+
+sql -c 'CREATE TABLE private (id int)' >/dev/null
+mode learning
+sql -U app -c 'SELECT id FROM private' >/dev/null
+equals 'no rule for a statement without privilege' "$(rule approved 'SELECT id FROM private')$(rule pending 'SELECT id FROM private')" 00
+sql -U app -c 'VACUUM public_data' >/dev/null
+equals 'learned after its transaction ended' "$(rule approved 'VACUUM public_data')" 1
+
+mode enforcing
+q='SELECT id FROM public_data ORDER BY v'
+blocked 'approve: blocked before' -U app -c "$q"
+mode disabled
+equals 'approve: a rejection is pending' "$(rule pending "$q")" 1
+if grep -q 'To allow it: SELECT sql_firewall_approve' /tmp/server.log; then ok 'approve: the log says how'
+else not_ok 'approve: the log says how' 'no hint in the server log'; fi
+equals 'approve' "$(change approve "$q")" t
+equals 'approve: again' "$(change approve "$q")" f
+mode enforcing
+allowed 'approve: allowed after' -U app -c "$q"
+out=$(sql -U app -c "SELECT sql_firewall_reset()")
+case $out in *'Prohibited'*|*'permission denied'*) ok 'admin: not for other users' ;; *) not_ok 'admin: not for other users' "$out" ;; esac
+
+# Modes per role, and the way back in for a superuser.
+blocked 'modes: superuser without a rule' -c 'SHOW work_mem'
+allowed 'modes: superuser connection override' -c 'SELECT 1' "dbname=postgres options='-c sql_firewall.firewall=disabled'"
+export PGOPTIONS='-c sql_firewall.firewall=disabled'
+sql -c "ALTER ROLE app SET sql_firewall.firewall = 'disabled'" >/dev/null
+unset PGOPTIONS
+allowed 'modes: per role' -U app -c 'SELECT count(*) FROM secrets'
+export PGOPTIONS='-c sql_firewall.firewall=disabled'
+sql -c 'ALTER ROLE app RESET sql_firewall.firewall' >/dev/null
+unset PGOPTIONS
+out=$(PGOPTIONS='-c sql_firewall.firewall=disabled' sql -U app -c 'SELECT 1')
+case $out in *'permission denied'*) ok 'modes: only superusers choose' ;; *) not_ok 'modes: only superusers choose' "$out" ;; esac
 
 mode enforcing
 restart
-allowed 'rules survive restart' -U app -c 'SELECT v FROM public_data WHERE id = 2'
-kill -9 "$(head -n 1 "$PGDATA/postmaster.pid")"
-sleep 2
-pg_ctl start -s -w -l /tmp/server.log
-allowed 'saved rules survive a crash' -U app -c 'SELECT v FROM public_data WHERE id = 3'
-mode learning
-out=$(sql -c 'SELECT sql_firewall_reset()')
-case $out in *'disable mode'*) ok 'change rules only when disabled' ;; *) not_ok 'change rules only when disabled' "$out" ;; esac
+allowed 'rules survive restart' -U app -c "$q"
+kill_cluster "$PGDATA"
+start
+allowed 'rules survive a crash' -U app -c "$q"
+
+mode disabled
+equals 'delete' "$(change delete "$q")" t
+kill_cluster "$PGDATA"
+start
+equals 'a deletion survives a crash' "$(rule approved "$q")" 0
+
+# Crash between the WAL record and the rename, with a checkpoint running.
+mode enforcing
+sql -U app -c "$q" >/dev/null
+mode disabled
+touch "$PGDATA/sql_firewall/rules.stall"
+change approve "$q" >/dev/null &
+sleep 1
+if timeout 2 psql -X -q -c CHECKPOINT; then not_ok 'checkpoint waits for a change' 'it finished'
+else ok 'checkpoint waits for a change'; fi
+kill_cluster "$PGDATA"
+wait
+rm "$PGDATA/sql_firewall/rules.stall"
+start
+equals 'the change survives that crash' "$(rule approved "$q")" 1
+
+# A damaged file is kept aside and nothing from it is used.
+pg_ctl stop -s -m fast
+cp "$PGDATA/sql_firewall/rules" /tmp/rules.good
+printf 'x' >>"$PGDATA/sql_firewall/rules"
+start
+equals 'damaged file: no rules' "$(sql -c 'SELECT count(*) FROM sql_firewall.sql_firewall_statements')" 0
+if [ -f "$PGDATA/sql_firewall/rules.bad" ] && grep -q 'cannot use rule file.*checksum' /tmp/server.log
+then ok 'damaged file: kept and reported'; else not_ok 'damaged file: kept and reported' "$(ls "$PGDATA/sql_firewall")"; fi
+pg_ctl stop -s -m fast
+cp /tmp/rules.good "$PGDATA/sql_firewall/rules"
+start
+
+# A standby gets the rules through WAL.
+standby=/tmp/fwstandby
+pg_basebackup -D "$standby" -R
+standby_start() { pg_ctl -D "$standby" -o '-p 5433' start -s -w -l /tmp/standby.log || { tail -20 /tmp/standby.log; exit 1; }; }
+echo "sql_firewall.firewall = 'enforcing'" > "$standby/mode.conf"
+standby_start
+on_standby() { sql -p 5433 "$@"; }
+# until_standby allowed|blocked: wait for app's $q to behave so there
+until_standby() {
+	for _ in $(seq 1 100); do
+		if on_standby -U app -c "$q" >/dev/null 2>&1; then got=allowed; else got=blocked; fi
+		[ $got = "$1" ] && break
+		sleep 0.2
+	done
+	equals "$2" "$got" "$1"
+}
+until_standby allowed 'standby: copied rules'
+equals 'delete on the primary' "$(change delete "$q")" t
+until_standby blocked 'standby: deletion arrives'
+q2='SELECT v FROM public_data ORDER BY id'
+mode enforcing
+sql -U app -c "$q2" >/dev/null
+mode disabled
+change approve "$q2" >/dev/null
+q=$q2
+until_standby allowed 'standby: approval arrives'
+pg_ctl -D "$standby" stop -s -m fast
+standby_start
+until_standby allowed 'standby: rules after restart'
+kill_cluster "$standby"
+standby_start
+until_standby allowed 'standby: rules after a crash'
+export PGOPTIONS='-c sql_firewall.firewall=disabled'
+out=$(on_standby -c 'SELECT sql_firewall_reset()')
+case $out in *'on a standby'*) ok 'standby: changes refused' ;; *) not_ok 'standby: changes refused' "$out" ;; esac
+unset PGOPTIONS
+q3='SELECT v, id FROM public_data'
+on_standby -U app -c "$q3" >/dev/null
+pg_ctl -D "$standby" promote -s -w
+export PGOPTIONS='-c sql_firewall.firewall=disabled'
+equals 'promoted standby: approve' "$(on_standby -c "SELECT sql_firewall_approve(dbname, rolename, digest) FROM sql_firewall.sql_firewall_statements WHERE query = '$q3'")" t
+unset PGOPTIONS
+allowed 'promoted standby: approved rule works' -p 5433 -U app -c "$q3"
+pg_ctl -D "$standby" stop -s -m fast
+
+mode disabled
+sql -c 'SELECT sql_firewall_reset()' >/dev/null
+equals 'reset' "$(sql -c 'SELECT count(*) FROM sql_firewall.sql_firewall_statements')" 0
+
 # Identity: what one rule does and does not cover.
 mode disabled
 sql <<'SQL' >/dev/null || exit 1
