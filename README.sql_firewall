@@ -199,9 +199,8 @@ standbys. Changes are made on the primary.
   fingerprint version, is renamed to rules.bad and no rules are loaded.
   Restore a good copy and restart, or learn the rules again.
 
-The WAL records use the resource manager ID 128, which PostgreSQL reserves
-for experiments. No other extension using it can be loaded at the same
-time. An ID of our own has to be reserved before release.
+The WAL records use the resource manager ID 190. No other extension using
+that ID can be loaded at the same time.
 
 
 Views

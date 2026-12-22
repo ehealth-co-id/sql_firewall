@@ -81,7 +81,7 @@ It is approved or pending.
   the change may have removed some. Upgrade standbys before the primary.
 - Queries take only the shared lock.
 
-The resource manager uses ID 128, which is reserved for experiments. A standby
+The resource manager uses ID 190. A standby
 or a recovering server without the library stops at the first such record.
 
 ## Function deny list
@@ -123,7 +123,7 @@ run with it has finished yet.
 
 ## Open items
 
-- Reserve a resource manager ID on the PostgreSQL wiki before release.
+- Add resource manager ID 190 to the PostgreSQL wiki list before release.
 - Overhead: the target is under 5% on `pgbench -S`. It has not been confirmed
   on the finished code with many clients.
 - Explaining a rejection (the nearest rule) is not built.

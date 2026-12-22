@@ -28,10 +28,11 @@
 #include "sql_firewall.h"
 
 /*
- * Use the experimental ID until one is reserved on the PostgreSQL wiki.
- * Changing it makes WAL written with the old one impossible to replay.
+ * Our resource manager ID, to be listed on the PostgreSQL wiki's
+ * CustomWALResourceManagers page.  Changing it makes WAL written with the old
+ * one impossible to replay.
  */
-#define FW_RMGR_ID		RM_EXPERIMENTAL_ID
+#define FW_RMGR_ID		190
 #define FW_XLOG_RULES	0x00
 #define FW_FILE_TMP		FW_FILE ".tmp"
 
