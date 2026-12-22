@@ -13,6 +13,7 @@
  * FW_FORMAT_VERSION, and read it only if reader->version is that high, with a
  * default otherwise.  A reader refuses versions newer than its own.
  *
+ * Copyright (c) 2026, eHealth.co.id (Aksara Digital Indonesia, PT)
  * Copyright (c) 2015, Uptime Technologies, LLC
  *
  *-------------------------------------------------------------------------

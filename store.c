@@ -7,6 +7,7 @@
  * WAL record; only fw_change_rules() in wal.c and WAL replay change them.
  * Pending rules (statements that were rejected) live in shared memory only.
  *
+ * Copyright (c) 2026, eHealth.co.id (Aksara Digital Indonesia, PT)
  * Copyright (c) 2015, Uptime Technologies, LLC
  *
  *-------------------------------------------------------------------------

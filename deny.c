@@ -8,6 +8,7 @@
  * object_access_hook.  Trigger functions, and SQL functions that would be
  * inlined, are only seen by fmgr_hook; asking for it also stops the inlining.
  *
+ * Copyright (c) 2026, eHealth.co.id (Aksara Digital Indonesia, PT)
  * Copyright (c) 2015, Uptime Technologies, LLC
  *
  *-------------------------------------------------------------------------

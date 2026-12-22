@@ -8,6 +8,7 @@
  * digest is split over PlanInvalItems with a cacheId that no system cache
  * uses: the plan cache copies them and never matches them.
  *
+ * Copyright (c) 2026, eHealth.co.id (Aksara Digital Indonesia, PT)
  * Copyright (c) 2015, Uptime Technologies, LLC
  *
  *-------------------------------------------------------------------------

@@ -3,6 +3,7 @@
  * sql_firewall.h
  *		Declarations shared by the sql_firewall modules.
  *
+ * Copyright (c) 2026, eHealth.co.id (Aksara Digital Indonesia, PT)
  * Copyright (c) 2015, Uptime Technologies, LLC
  *
  *-------------------------------------------------------------------------

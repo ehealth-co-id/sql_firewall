@@ -5,6 +5,7 @@
  *
  * Also the canonical token stream that identifies utility statements.
  *
+ * Copyright (c) 2026, eHealth.co.id (Aksara Digital Indonesia, PT)
  * Copyright (c) 2015, Uptime Technologies, LLC
  *
  *-------------------------------------------------------------------------

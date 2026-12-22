@@ -7,6 +7,7 @@
  * bytes as the rule file.  Replaying records in order therefore can't leave a
  * mixture, and a later change repairs an earlier failed file write.
  *
+ * Copyright (c) 2026, eHealth.co.id (Aksara Digital Indonesia, PT)
  * Copyright (c) 2015, Uptime Technologies, LLC
  *
  *-------------------------------------------------------------------------
