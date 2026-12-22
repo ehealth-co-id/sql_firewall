@@ -156,7 +156,7 @@ put_namespace(Walker *c, Oid nsp)
 static void
 put_local_name(Walker *c, const char *name, Oid nsp)
 {
-	if (isAnyTempNamespace(nsp) && fw_is_generated_temp_name(name))
+	if (fw_is_generated_temp_name(name) && isAnyTempNamespace(nsp))
 		put_str(c, "pg_temp_N");
 	else
 		put_str(c, name);
