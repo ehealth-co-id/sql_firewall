@@ -66,8 +66,9 @@ Other problems:
 - Judging parameter values. `pg_read_file($1)` is the application's decision.
 - Semantic equivalence beyond the rules listed below.
 - Anomaly scoring. Decisions must be exact and explainable.
-- Rules that survive a major upgrade. Rewritten trees differ between majors
-  (18 adds `RTE_GROUP`, for example), so the rule file stays tied to one major.
+- Every rule surviving a major upgrade. Rewritten trees differ between majors;
+  the encoding hides most of that (18's `RTE_GROUP`, for example), but not how
+  15 builds views, or 15 and 16 build `MERGE`.
 
 ## Flow
 
@@ -232,9 +233,8 @@ typedef struct FwKey
 - `relhash` and `relation_hash()` go away.
 - The core `queryid` moves to `FwEntry`, for joining with
   `pg_stat_statements` only. `compute_query_id = off` no longer breaks us.
-- `FW_FILE_MAGIC` changes, so old files are ignored. The header also records
-  the encoding version, `object_identity` and a hash of the sensitive-function
-  list; a mismatch discards the rules with a log message.
+- Each stored rule records the encoding version; rules of another version are
+  ignored with a log message.
 - SQL interface version 1.1: the view and `sql_firewall_add_rule()` use
   `digest bytea` in place of `relhash`. An upgrade script is needed.
 

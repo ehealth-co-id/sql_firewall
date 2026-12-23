@@ -1,7 +1,7 @@
 # sql_firewall design
 
 How the extension works, why, and what is not built yet. User documentation is
-in [README.sql_firewall](../README.sql_firewall). The reasoning behind the
+in [README.md](../README.md). The reasoning behind the
 fingerprint is in [fingerprint-design.md](fingerprint-design.md).
 
 ## Layers
@@ -9,6 +9,7 @@ fingerprint is in [fingerprint-design.md](fingerprint-design.md).
 | Layer | Question it answers | State |
 |---|---|---|
 | Learned rules | Has this role run a statement like this before? | built |
+| Checks, guard, templates | Is this unlike what the role does? | built; see [intelligent-firewall-design.md](intelligent-firewall-design.md) |
 | Function deny list | Is this function off limits, whatever the rules say? | built |
 | Object policy | Is this table, column or schema off limits? | proposed, prototype only |
 | Client address | May this user connect from here? | not planned; `pg_hba.conf` does this |
@@ -22,7 +23,10 @@ fingerprint is in [fingerprint-design.md](fingerprint-design.md).
 | `fingerprint.c` | canonical encoding of a query tree, and its SHA-256 |
 | `plancarry.c` | carries the digest on a `PlannedStmt` |
 | `normalize.c` | display text; drives the core scanner |
-| `store.c` | rules in shared memory |
+| `store.c` | rules, statements and known objects in shared memory |
+| `risk.c` | checks and traits of a query tree |
+| `facts.c` | the tables, columns and functions a plan uses |
+| `template.c` | templates and parents |
 | `worker.c` | the workers between the rule table and shared memory |
 | `deny.c` | function deny list |
 | `functions.c`, `sql_firewall--1.0.sql` | SQL interface |
@@ -34,7 +38,7 @@ fingerprint is in [fingerprint-design.md](fingerprint-design.md).
 planner_hook           encode the Query, hash it, attach the digest to the plan
 ExecutorStart_hook     read the digest, look the rule up, allow, warn or block
 ProcessUtility_hook    the same for utility statements
-after the statement    learn it, or keep it as pending
+after the statement    learn it, or note it as observed
 ```
 
 - The digest is computed **before** planning, which modifies the `Query`.
@@ -58,21 +62,29 @@ survives.
 named `pg_temp_<oid>`, in a schema named `pg_temp_<n>`. Both numbers change, so
 such names in a temporary schema are all fingerprinted alike.
 
+Each backend keeps what planning reads from the catalogs (encoded names, and
+each statement's flags and split digests), what a statement without a rule uses,
+and template verdicts, so that repeating a statement costs little. Catalog
+invalidations and reloads drop them.
+
 ## Rules and storage
 
 A rule is identified by database name, role name, statement kind and digest.
-It is approved (in the table), learned (waiting to be saved) or pending
-(rejected).
+It is approved (in the table), learned (waiting to be saved) or refused.
+Statements without a rule are observed (they ran) or pending (rejected).
 
-Approved rules are rows of `sql_firewall.rules` in the database named by
-`sql_firewall.database`. PostgreSQL gives them transactions, crash safety,
-replication and dumps. There is no custom WAL and no file.
+All of them are rows of `sql_firewall.statements` in the database named by
+`sql_firewall.database`; only approved and refused rows are loaded, so only they
+cause a reload. Observed and pending statements are kept apart in shared memory
+too, and can never take the room of rules. PostgreSQL gives them transactions, crash safety,
+replication and dumps. A table also means that a server without the library can
+still recover.
 
 ```
 approve, delete, reset   ordinary SQL writes; a trigger sends a relcache
                          invalidation, which commit records carry to standbys
 loader worker            copies the table into shared memory, once a second
-saver worker             inserts learned rules (primary only)
+saver worker             saves learned rules and statements seen (primary only)
 hooks                    read shared memory only
 ```
 
@@ -82,18 +94,16 @@ hooks                    read shared memory only
   fails or blocks can't stop the loading.
 - Rules that have not been refreshed for 10 s count as not loaded, so a dead or
   stuck loader can't keep a deleted rule allowed.
-- Rows carry the fingerprint version and PostgreSQL major version, both part of
-  the key, so a restored row of another version can't swallow a new one.
+- Rows carry the fingerprint version, part of the key, so a restored row of
+  another encoding can't swallow a new one. They also record the PostgreSQL
+  major version that made them, which does not limit where they apply:
+  `test/xver.sh` compares digests and `test/upgrade.sh` runs `pg_upgrade`.
 - Query text is stored as bytes with its encoding, because converting it to the
   rules database's encoding can fail.
 - Delete and reset lock the table against the saver, so that a rule waiting to
   be saved does not come back.
 - The workers' statements and the administration functions' own are not
   checked.
-
-An earlier version kept rules in a file and replicated them with a custom WAL
-resource manager. It was replaced because a server replaying those records
-without the library stops recovering. See [custom-wal.md](custom-wal.md).
 
 ## Function deny list
 
@@ -130,14 +140,17 @@ run with it has finished yet.
 - `BEGIN ATOMIC` bodies are checked only as part of the calling statement.
 - Fast-path calls and `CREATE EXTENSION` scripts need no rule. The deny list
   does cover fast-path calls.
-- Rules are tied to one PostgreSQL major version.
+- Views on 15, and `MERGE` on 15 and 16, encode differently from later
+  versions, so those rules do not survive an upgrade.
 
 ## Open items
 
-- Overhead: the target is under 5% on `pgbench -S`. On PostgreSQL 18 with 16
-  cores (7 pairs of 5 s runs, December 2026), median throughput was 0.2 to 5.4%
-  lower, or slightly higher, in five cases, and 8.6% lower with 32 clients on
-  the simple protocol. The runs were noisy; repeat on an idle server.
+- Overhead: the target is under 5% on `pgbench -S`. On PostgreSQL 15 with 32
+  cores (15 pairs of 5 s runs, December 2026), with 32 and 64 clients,
+  `enforcing` was 2 to 3% lower on the prepared protocol and 9 to 10% lower on
+  the simple one, so the target is missed there. `permissive` with nothing
+  approved was 5 to 6% and 19 to 20% lower, measured before the last caching.
+- Not tested: point-in-time recovery and `pg_rewind`.
 - Explaining a rejection (the nearest rule) is not built.
 - Not verified: the 15 to 18 digest carrier next to other planner hooks, such as
   `pg_hint_plan` or Citus.
