@@ -16,5 +16,5 @@ esac
 "$engine" run --rm -v "$root":/src:ro sql_firewall_test:"$major" sh -c '
     mkdir /build && cp /src/*.c /src/*.h /src/*.sql /src/*.control /src/Makefile /build &&
     perl /src/test/check_fields.pl /src/fingerprint_fields.txt "$(pg_config --includedir-server)" &&
-    make -C /build -s with_llvm=no COPT="-Werror -DFW_TEST_STALL" install &&
+    make -C /build -s with_llvm=no COPT="-Werror" install &&
     gosu postgres sh /src/test/run.sh'

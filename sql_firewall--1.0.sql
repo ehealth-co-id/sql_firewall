@@ -5,11 +5,37 @@
 
 CREATE SCHEMA sql_firewall;
 
+-- The approved rules.  Only the one in the database named by
+-- sql_firewall.database is used; a worker copies it into shared memory.
+CREATE TABLE sql_firewall.rules (
+    dbname name NOT NULL,
+    rolename name NOT NULL,
+    kind int NOT NULL CHECK (kind IN (0, 1)),
+    digest bytea NOT NULL CHECK (octet_length(digest) = 32),
+    fingerprint_version int NOT NULL,
+    pg_version int NOT NULL,
+    encoding int NOT NULL,
+    query bytea NOT NULL,       -- for display only, in that encoding
+    PRIMARY KEY (dbname, rolename, kind, digest, fingerprint_version, pg_version)
+);
+SELECT pg_catalog.pg_extension_config_dump('sql_firewall.rules', '');
+
+CREATE FUNCTION sql_firewall.rules_changed()
+RETURNS trigger
+AS 'MODULE_PATHNAME', 'sql_firewall_rules_changed'
+LANGUAGE C;
+
+CREATE TRIGGER changed
+    AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON sql_firewall.rules
+    FOR EACH STATEMENT EXECUTE FUNCTION sql_firewall.rules_changed();
+ALTER TABLE sql_firewall.rules ENABLE ALWAYS TRIGGER changed;
+
 -- Register functions.
 CREATE FUNCTION sql_firewall_reset()
 RETURNS void
 AS 'MODULE_PATHNAME'
-LANGUAGE C;
+LANGUAGE C
+SET search_path = pg_catalog, pg_temp;
 
 CREATE FUNCTION sql_firewall_rules(IN showtext boolean,
     OUT dbname name,
@@ -55,12 +81,14 @@ GRANT SELECT ON sql_firewall.sql_firewall_stat TO PUBLIC;
 CREATE FUNCTION sql_firewall_approve(dbname name, rolename name, digest bytea)
 RETURNS boolean
 AS 'MODULE_PATHNAME'
-LANGUAGE C STRICT;
+LANGUAGE C STRICT
+SET search_path = pg_catalog, pg_temp;
 
 CREATE FUNCTION sql_firewall_delete(dbname name, rolename name, digest bytea)
 RETURNS boolean
 AS 'MODULE_PATHNAME'
-LANGUAGE C STRICT;
+LANGUAGE C STRICT
+SET search_path = pg_catalog, pg_temp;
 
 -- Don't want this to be available to non-superusers.
 REVOKE ALL ON FUNCTION sql_firewall_reset() FROM PUBLIC;

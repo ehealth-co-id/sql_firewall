@@ -6,8 +6,8 @@
 	  database and role name.
 	* Check statements before they run, including EXECUTE arguments, and
 	  log rejected statements.
-	* Keep approved rules in one file, written to WAL through a custom
-	  resource manager, so that they survive crashes and reach standbys.
+	* Keep approved rules in a table in the database named by
+	  sql_firewall.database; background workers copy it into shared memory.
 	* Add approve and delete for single rules, and pending rules.
 	* Learn only statements PostgreSQL accepts.
 	* Allow setting sql_firewall.firewall per role and database.

@@ -25,7 +25,8 @@
 #define FW_ENCODING_VERSION	1
 
 #define FW_MAX_PENDING	500
-#define FW_FILE			"sql_firewall/rules"
+/* block if the rules were last known to be current longer ago than this (ms) */
+#define FW_MAX_STALE	10000
 
 typedef enum FwMode
 {
@@ -53,41 +54,39 @@ typedef struct FwKey
 	uint8		digest[FW_DIGEST_LEN];
 } FwKey;
 
+typedef enum FwStatus
+{
+	FW_PENDING,					/* rejected; in memory only */
+	FW_LEARNED,					/* to be saved to the table */
+	FW_APPROVED					/* in the table */
+} FwStatus;
+
 typedef struct FwEntry
 {
 	FwKey		key;			/* must be first */
-	bool		approved;		/* otherwise pending */
-	bool		seen;			/* used by fw_store_apply() */
+	FwStatus	status;
+	bool		saved;			/* learned, and already inserted */
+	bool		seen;			/* used by fw_store_load() */
 	pg_atomic_uint64 calls;
 	int			encoding;		/* encoding of query[] */
 	char		query[FLEXIBLE_ARRAY_MEMBER];	/* for display only */
 } FwEntry;
 
-typedef enum FwChange
+typedef enum FwCheck
 {
-	FW_CHANGE_ADD,
-	FW_CHANGE_DELETE,
-	FW_CHANGE_CLEAR
-} FwChange;
+	FW_ALLOWED,
+	FW_NO_RULE,
+	FW_NOT_LOADED				/* or not refreshed for too long */
+} FwCheck;
 
-/* Reads a rule set; see format.c. */
-typedef struct FwReader
-{
-	const char *pos;
-	int			left;
-	bool		bad;
-	uint32		version;		/* format version of the data */
-	uint32		count;			/* number of rules */
-} FwReader;
-
-/* One rule of a set; query points into the data and is not terminated. */
-typedef struct FwRecord
+/* One rule outside shared memory; query need not be terminated. */
+typedef struct FwRule
 {
 	FwKey		key;
 	int			encoding;
 	const char *query;
 	int			query_len;
-} FwRecord;
+} FwRule;
 
 /* GUC variables */
 extern bool fw_log_decisions;
@@ -95,47 +94,37 @@ extern int	fw_mode;
 extern int	fw_max_rules;
 extern int	fw_query_size;
 extern char *fw_sensitive_functions;
+extern char *fw_database;
+
+/* set while the firewall runs statements of its own, which it doesn't check */
+extern bool fw_internal;
 
 /* store.c */
 extern void fw_store_shmem_request(void);
 extern void fw_store_shmem_startup(void);
 extern void fw_require_loaded(void);
-extern bool fw_store_allows(const FwKey *key);
-extern bool fw_store_find(const FwKey *key, bool *approved, char **query,
-						  int *encoding);
-extern bool fw_store_has_room(void);
+extern FwCheck fw_store_check(const FwKey *key);
+extern bool fw_store_find(const FwKey *key, char **query, int *encoding);
+extern bool fw_store_has_room(const FwKey *key);
+extern bool fw_store_learn(const FwKey *key, const char *query, int encoding);
 extern void fw_store_add_pending(const FwKey *key, const char *query,
 								 int encoding);
-extern void fw_store_remove_pending(const FwKey *key);
+extern bool fw_store_forget(const FwKey *key);
+extern bool fw_store_has_unsaved(void);
+extern int	fw_store_unsaved(FwRule *rules, int limit);
+extern void fw_store_saved(const FwRule *rules, int count);
+extern uint32 fw_store_load(const FwRule *rules, uint64 count);
+extern void fw_store_synced(void);
 extern void fw_store_foreach(void (*callback) (FwEntry *entry, void *arg),
 							 void *arg);
-extern LWLock *fw_store_writer_lock(void);
-extern void fw_store_serialize(StringInfo out, const FwKey *add,
-							   const char *query, int encoding,
-							   const FwKey *drop, bool empty);
-extern void fw_store_apply(const char *data, int len);
-extern void fw_store_discard(void);
-extern bool fw_file_write(const char *path, const char *data, int len,
-						  int elevel);
 extern void fw_count_warning(void);
 extern void fw_count_error(void);
 extern uint64 fw_warning_count(void);
 extern uint64 fw_error_count(void);
 extern void fw_reset_counts(void);
 
-/* format.c */
-extern void fw_format_begin(StringInfo out);
-extern void fw_format_rule(StringInfo out, const FwKey *key, int encoding,
-						   const char *query);
-extern void fw_format_end(StringInfo out, uint32 count);
-extern const char *fw_format_open(FwReader *reader, const char *data, int len);
-extern bool fw_format_next(FwReader *reader, FwRecord *record);
-extern const char *fw_format_problem(const char *data, int len);
-
-/* wal.c */
-extern void fw_wal_init(void);
-extern bool fw_change_rules(FwChange change, const FwKey *key,
-							const char *query, int encoding);
+/* worker.c */
+extern void fw_workers_init(void);
 
 /* sql_firewall.c */
 extern void fw_violation(const char *message, const char *detail_log);

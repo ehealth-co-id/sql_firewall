@@ -47,6 +47,8 @@ int			fw_mode = FW_MODE_DISABLED;
 int			fw_max_rules = 5000;
 int			fw_query_size = 1024;
 char	   *fw_sensitive_functions = NULL;
+char	   *fw_database = NULL;
+bool		fw_internal = false;
 
 #define DEFAULT_SENSITIVE_FUNCTIONS \
 	"pg_read_file,pg_read_binary_file,pg_stat_file,pg_ls_dir,lo_import," \
@@ -155,9 +157,10 @@ reject(const char *reason, FwKind kind, const FwKey *key, const char *text)
 
 		for (int i = 0; i < FW_DIGEST_LEN; i++)
 			sprintf(hex + i * 2, "%02x", key->digest[i]);
-		rule = psprintf(". To allow it: SELECT sql_firewall_approve(%s, %s, '\\x%s')",
+		rule = psprintf(". To allow it: SELECT sql_firewall_approve(%s, %s, '\\x%s') in database \"%s\"",
 						quote_literal_cstr(NameStr(key->dbname)),
-						quote_literal_cstr(NameStr(key->rolename)), hex);
+						quote_literal_cstr(NameStr(key->rolename)), hex,
+						fw_database);
 	}
 
 	fw_violation("Prohibited SQL statement",
@@ -208,6 +211,7 @@ check_statement(FwKind kind, const uint8 *digest, const Statement *statement,
 {
 	MemoryContext old;
 	char	   *text;
+	FwCheck		check;
 
 	record->query = NULL;
 
@@ -229,14 +233,25 @@ check_statement(FwKind kind, const uint8 *digest, const Statement *statement,
 	}
 
 	make_key(&record->key, kind, digest);
-	if (fw_store_allows(&record->key))
+	check = fw_store_check(&record->key);
+	if (check == FW_ALLOWED)
 	{
 		log_decision("allowed", kind, digest, statement);
 		return;
 	}
-	log_decision("no rule", kind, digest, statement);
+	log_decision(check == FW_NOT_LOADED ? "rules not loaded" : "no rule", kind,
+				 digest, statement);
 
 	text = statement_text(statement);
+
+	/* without the rules, don't claim that there is none for this statement */
+	if (check == FW_NOT_LOADED && fw_mode != FW_MODE_LEARNING)
+	{
+		fw_violation("SQL firewall rules are not loaded",
+					 psprintf("The rules in database \"%s\" are not loaded or not current. Statement: %s",
+							  fw_database, fw_normalize(text)));
+		return;
+	}
 
 	/* an enforced rejection never gets further, so note it now */
 	if (fw_mode == FW_MODE_ENFORCING)
@@ -263,8 +278,8 @@ remember(const Record *record)
 	if (fw_mode != FW_MODE_LEARNING || RecoveryInProgress())
 		fw_store_add_pending(&record->key, record->query,
 							 GetDatabaseEncoding());
-	else if (!fw_change_rules(FW_CHANGE_ADD, &record->key, record->query,
-							  GetDatabaseEncoding()))
+	else if (!fw_store_learn(&record->key, record->query,
+							 GetDatabaseEncoding()))
 		ereport(WARNING,
 				(errmsg("sql_firewall cannot learn more than %d rules",
 						fw_max_rules),
@@ -277,7 +292,7 @@ remember(const Record *record)
 static bool
 is_active(void)
 {
-	return fw_mode != FW_MODE_DISABLED && !creating_extension &&
+	return fw_mode != FW_MODE_DISABLED && !creating_extension && !fw_internal &&
 		!IsParallelWorker();
 }
 
@@ -498,8 +513,13 @@ _PG_init(void)
 							   check_sensitive_functions,
 							   assign_sensitive_functions, NULL);
 
+	DefineCustomStringVariable("sql_firewall.database",
+							   "Sets the database that holds the rules.",
+							   NULL, &fw_database, "postgres",
+							   PGC_POSTMASTER, 0, NULL, NULL, NULL);
+
 	fw_deny_init();
-	fw_wal_init();
+	fw_workers_init();
 	MarkGUCPrefixReserved("sql_firewall");
 
 	prev_shmem_request_hook = shmem_request_hook;

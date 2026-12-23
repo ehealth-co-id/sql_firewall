@@ -11,10 +11,15 @@
 #include "postgres.h"
 
 #include "fmgr.h"
+#include "access/xlog.h"
+#include "catalog/pg_type.h"
+#include "commands/dbcommands.h"
+#include "executor/spi.h"
 #include "funcapi.h"
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "utils/builtins.h"
+#include "utils/lsyscache.h"
 #include "utils/tuplestore.h"
 #if PG_VERSION_NUM >= 160000
 #include "varatt.h"
@@ -76,7 +81,9 @@ put_rule(FwEntry *entry, void *arg)
 	}
 	else
 		nulls[3] = true;
-	values[4] = CStringGetTextDatum(entry->approved ? "approved" : "pending");
+	values[4] = CStringGetTextDatum(entry->status == FW_APPROVED ? "approved" :
+									entry->status == FW_LEARNED ? "learned" :
+									"pending");
 
 	if (!state->showtext)
 		nulls[5] = true;
@@ -110,6 +117,63 @@ sql_firewall_rules(PG_FUNCTION_ARGS)
 	return (Datum) 0;
 }
 
+/*
+ * Changes are ordinary writes to the rule table, so they commit, roll back and
+ * replicate like any other.
+ */
+static void
+require_writable(const char *function)
+{
+	require_superuser(function);
+
+	if (RecoveryInProgress())
+		ereport(ERROR,
+				(errcode(ERRCODE_READ_ONLY_SQL_TRANSACTION),
+				 errmsg("sql_firewall cannot change approved rules on a standby"),
+				 errhint("Run it on the primary; the change is replicated here.")));
+	if (strcmp(get_database_name(MyDatabaseId), fw_database) != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("%s must run in database \"%s\", which holds the rules",
+						function, fw_database)));
+}
+
+/*
+ * Run a statement on the rule table, which the firewall does not check.
+ * Returns the number of rows.
+ */
+static uint64
+run(const char *sql, int nargs, Oid *types, Datum *values)
+{
+	uint64		rows = 0;
+	bool		save = fw_internal;
+
+	fw_internal = true;
+	PG_TRY();
+	{
+		SPI_connect();
+		if (SPI_execute_with_args(sql, nargs, types, values, NULL, false, 0) < 0)
+			elog(ERROR, "sql_firewall could not change the rules");
+		rows = SPI_processed;
+		SPI_finish();
+	}
+	PG_FINALLY();
+	{
+		fw_internal = save;
+	}
+	PG_END_TRY();
+
+	return rows;
+}
+
+/* Keep the saver from inserting what is about to be forgotten. */
+static void
+lock_rules(void)
+{
+	(void) run("LOCK TABLE sql_firewall.rules IN SHARE ROW EXCLUSIVE MODE",
+			   0, NULL, NULL);
+}
+
 /* The key named by (database, role, digest) arguments, with kind zero. */
 static void
 key_from_arguments(FunctionCallInfo fcinfo, FwKey *key)
@@ -129,32 +193,44 @@ key_from_arguments(FunctionCallInfo fcinfo, FwKey *key)
 	memcpy(key->digest, VARDATA_ANY(digest), FW_DIGEST_LEN);
 }
 
-/* Approve a pending rule.  Returns false if it already was. */
+/* Approve a rule seen before.  Returns false if it already was. */
 Datum
 sql_firewall_approve(PG_FUNCTION_ARGS)
 {
 	FwKey		key;
 
-	require_superuser("sql_firewall_approve");
+	require_writable("sql_firewall_approve");
 	key_from_arguments(fcinfo, &key);
 
 	for (key.kind = FW_KIND_QUERY; key.kind <= FW_KIND_UTILITY; key.kind++)
 	{
-		bool		approved;
+		Oid			types[8] = {NAMEOID, NAMEOID, INT4OID, BYTEAOID, INT4OID,
+		INT4OID, INT4OID, BYTEAOID};
+		Datum		values[8];
 		char	   *query;
 		int			encoding;
+		bytea	   *text;
 
-		if (!fw_store_find(&key, &approved, &query, &encoding))
+		if (!fw_store_find(&key, &query, &encoding))
 			continue;
-		if (approved)
-			PG_RETURN_BOOL(false);
-		if (!fw_change_rules(FW_CHANGE_ADD, &key, query, encoding))
+		if (!fw_store_has_room(&key))
 			ereport(ERROR,
 					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 					 errmsg("sql_firewall cannot hold more than %d rules",
 							fw_max_rules),
 					 errhint("Raise sql_firewall.max and restart, or delete unused rules.")));
-		PG_RETURN_BOOL(true);
+		text = (bytea *) cstring_to_text(query);
+		values[0] = NameGetDatum(&key.dbname);
+		values[1] = NameGetDatum(&key.rolename);
+		values[2] = Int32GetDatum(key.kind);
+		values[3] = PG_GETARG_DATUM(2);
+		values[4] = Int32GetDatum(FW_ENCODING_VERSION);
+		values[5] = Int32GetDatum(PG_VERSION_NUM / 10000);
+		values[6] = Int32GetDatum(encoding);
+		values[7] = PointerGetDatum(text);
+		PG_RETURN_BOOL(run("INSERT INTO sql_firewall.rules "
+						   "VALUES ($1, $2, $3, $4, $5, $6, $7, $8) "
+						   "ON CONFLICT DO NOTHING", 8, types, values) > 0);
 	}
 
 	ereport(ERROR,
@@ -165,28 +241,30 @@ sql_firewall_approve(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(false);
 }
 
-/* Delete a rule, approved or pending.  Returns false if there was none. */
+/* Delete a rule of any status.  Returns false if there was none. */
 Datum
 sql_firewall_delete(PG_FUNCTION_ARGS)
 {
 	FwKey		key;
+	Oid			types[3] = {NAMEOID, NAMEOID, BYTEAOID};
+	Datum		values[3];
 	bool		deleted = false;
 
-	require_superuser("sql_firewall_delete");
+	require_writable("sql_firewall_delete");
 	key_from_arguments(fcinfo, &key);
 
+	lock_rules();
 	for (key.kind = FW_KIND_QUERY; key.kind <= FW_KIND_UTILITY; key.kind++)
-	{
-		bool		approved;
+		if (fw_store_forget(&key))
+			deleted = true;
 
-		if (!fw_store_find(&key, &approved, NULL, NULL))
-			continue;
-		if (approved)
-			(void) fw_change_rules(FW_CHANGE_DELETE, &key, NULL, 0);
-		else
-			fw_store_remove_pending(&key);
+	values[0] = NameGetDatum(&key.dbname);
+	values[1] = NameGetDatum(&key.rolename);
+	values[2] = PG_GETARG_DATUM(2);
+	if (run("DELETE FROM sql_firewall.rules "
+			"WHERE dbname = $1 AND rolename = $2 AND digest = $3",
+			3, types, values) > 0)
 		deleted = true;
-	}
 
 	PG_RETURN_BOOL(deleted);
 }
@@ -194,9 +272,11 @@ sql_firewall_delete(PG_FUNCTION_ARGS)
 Datum
 sql_firewall_reset(PG_FUNCTION_ARGS)
 {
-	require_superuser("sql_firewall_reset");
-	(void) fw_change_rules(FW_CHANGE_CLEAR, NULL, NULL, 0);
-	fw_store_remove_pending(NULL);
+	require_writable("sql_firewall_reset");
+
+	lock_rules();
+	(void) fw_store_forget(NULL);
+	(void) run("DELETE FROM sql_firewall.rules", 0, NULL, NULL);
 	PG_RETURN_VOID();
 }
 

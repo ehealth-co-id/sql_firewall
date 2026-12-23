@@ -21,9 +21,8 @@ fingerprint is in [fingerprint-design.md](fingerprint-design.md).
 | `fingerprint.c` | canonical encoding of a query tree, and its SHA-256 |
 | `plancarry.c` | carries the digest on a `PlannedStmt` |
 | `normalize.c` | display text; drives the core scanner |
-| `store.c` | rules in shared memory and the rule file |
-| `format.c` | the bytes of a rule set, for the file and WAL |
-| `wal.c` | the one path that changes approved rules, and replay |
+| `store.c` | rules in shared memory |
+| `worker.c` | the workers between the rule table and shared memory |
 | `deny.c` | function deny list |
 | `functions.c`, `sql_firewall--1.0.sql` | SQL interface |
 | `fingerprint_fields.txt`, `test/check_fields.pl` | fail the build on an unreviewed node field |
@@ -61,28 +60,39 @@ such names in a temporary schema are all fingerprinted alike.
 ## Rules and storage
 
 A rule is identified by database name, role name, statement kind and digest.
-It is approved or pending.
+It is approved (in the table), learned (waiting to be saved) or pending
+(rejected).
 
-- Approved rules are in shared memory, in `$PGDATA/sql_firewall/rules` and in
-  WAL. Pending rules (at most 500) and call counts are in memory only.
-- One function changes the approved set, under one lock: build the new set,
-  write and fsync a temporary file, log the whole set as one WAL record, flush,
-  rename, then update shared memory.
-- `DELAY_CHKPT_START` is held from the record to the rename. Without it a
-  checkpoint can complete in between, and a crash then loses the change.
-- Logging the whole set keeps replay simple: the last record wins, and a later
-  change repairs an earlier failed file write. Replay never raises an error.
-- A rule set carries a format version, the fingerprint version, the PostgreSQL
-  major version and a checksum. A file that cannot be used is renamed to
-  `rules.bad`.
-- A new field raises the format version; readers accept older versions and
-  refuse newer ones.
-- A standby that cannot read a change discards all its approved rules, because
-  the change may have removed some. Upgrade standbys before the primary.
-- Queries take only the shared lock.
+Approved rules are rows of `sql_firewall.rules` in the database named by
+`sql_firewall.database`. PostgreSQL gives them transactions, crash safety,
+replication and dumps. There is no custom WAL and no file.
 
-The resource manager uses ID 190. A standby
-or a recovering server without the library stops at the first such record.
+```
+approve, delete, reset   ordinary SQL writes; a trigger sends a relcache
+                         invalidation, which commit records carry to standbys
+loader worker            copies the table into shared memory, once a second
+saver worker             inserts learned rules (primary only)
+hooks                    read shared memory only
+```
+
+- Lookups never read the table, so they work in every database, for statements
+  without a snapshot, and without recursion.
+- The loader only reads, and the saver is a separate process, so a save that
+  fails or blocks can't stop the loading.
+- Rules that have not been refreshed for 10 s count as not loaded, so a dead or
+  stuck loader can't keep a deleted rule allowed.
+- Rows carry the fingerprint version and PostgreSQL major version, both part of
+  the key, so a restored row of another version can't swallow a new one.
+- Query text is stored as bytes with its encoding, because converting it to the
+  rules database's encoding can fail.
+- Delete and reset lock the table against the saver, so that a rule waiting to
+  be saved does not come back.
+- The workers' statements and the administration functions' own are not
+  checked.
+
+An earlier version kept rules in a file and replicated them with a custom WAL
+resource manager. It was replaced because a server replaying those records
+without the library stops recovering. See [custom-wal.md](custom-wal.md).
 
 ## Function deny list
 
@@ -123,9 +133,10 @@ run with it has finished yet.
 
 ## Open items
 
-- Add resource manager ID 190 to the PostgreSQL wiki list before release.
-- Overhead: the target is under 5% on `pgbench -S`. It has not been confirmed
-  on the finished code with many clients.
+- Overhead: the target is under 5% on `pgbench -S`. On PostgreSQL 18 with 16
+  cores (7 pairs of 5 s runs, December 2026), median throughput was 0.2 to 5.4%
+  lower, or slightly higher, in five cases, and 8.6% lower with 32 clients on
+  the simple protocol. The runs were noisy; repeat on an idle server.
 - Explaining a rejection (the nearest rule) is not built.
 - Not verified: the 15 to 18 digest carrier next to other planner hooks, such as
   `pg_hint_plan` or Citus.

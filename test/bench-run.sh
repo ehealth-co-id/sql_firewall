@@ -18,9 +18,11 @@ mode() {
 }
 echo "sql_firewall.firewall = 'disabled'" >"$PGDATA/mode.conf"
 pg_ctl start -s -w -l /tmp/log
+psql -X -q -c 'create extension sql_firewall'	# holds the rules
 pgbench -i -q -s "$SCALE" >/dev/null 2>&1
 mode learning
 for proto in simple prepared; do pgbench -n -S -M $proto -t 200 >/dev/null; done
+sleep 3				# learned rules take a moment to load
 
 cores=$(nproc)
 echo "cores $cores, PostgreSQL $(psql -Atc 'show server_version'), scale $SCALE"
@@ -52,5 +54,5 @@ for proto in simple prepared; do
 	done
 done
 # every statement must have had a rule
-echo "rejected: $(grep -c Prohibited /tmp/log || true)"
+echo "rejected: $(grep -c 'Prohibited\|not loaded' /tmp/log || true)"
 pg_ctl stop -s -m fast

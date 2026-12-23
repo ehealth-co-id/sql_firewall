@@ -98,6 +98,7 @@ Configuration
      <add>
      shared_preload_libraries = 'sql_firewall'
      sql_firewall.firewall = 'learning'
+     sql_firewall.database = 'mydb'
      </add>
      $ pg_ctl -D $PGDATA restart
      $ psql mydb
@@ -120,6 +121,11 @@ GUC Parameters
 
   A superuser locked out in the "enforcing" mode can connect with
   PGOPTIONS='-c sql_firewall.firewall=disabled'.
+
+* sql_firewall.database
+
+  The database that holds the rules, 'postgres' by default. Requires a
+  restart.
 
 * sql_firewall.denied_functions
 
@@ -157,7 +163,8 @@ GUC Parameters
 Functions
 ---------
 
-All but the warning and error counters are superuser only.
+All but the warning and error counters are superuser only. The first three
+must run in the database named by sql_firewall.database.
 
 * sql_firewall_approve(dbname, rolename, digest)
 
@@ -180,27 +187,38 @@ All but the warning and error counters are superuser only.
 Storage and replication
 -----------------------
 
-Approved rules are stored in $PGDATA/sql_firewall/rules and written to WAL
-whenever they change, so they survive a crash and are copied to physical
-standbys. Changes are made on the primary.
+Approved rules are rows of the table sql_firewall.rules in one database,
+named by sql_firewall.database. Create the extension there. Two background
+workers connect the table to shared memory, which covers every database:
 
-* Every standby needs sql_firewall in shared_preload_libraries. A standby
-  without it stops at the first rule change it replays.
-* Removing the library has the same effect on crash recovery: shut the
-  server down cleanly first.
+* the loader copies the table into shared memory, checking once a second;
+* the saver inserts learned rules.
+
+They take two of max_worker_processes. The rules are replicated, backed up
+and dumped like any table. Physical standbys load them; change them on the
+primary.
+
+What follows from this:
+
+* A change takes about a second or two to take effect.
+* Until the rules are loaded after a start, or if they have not been refreshed
+  for 10 seconds, statements are rejected in the "enforcing" mode with "SQL
+  firewall rules are not loaded". This also happens without the extension in
+  that database, or with no free worker slot.
+* A server without sql_firewall in shared_preload_libraries runs and
+  replicates normally, but enforces nothing. Check every standby.
+* With synchronous replication, a delete is not visible until the standby has
+  confirmed it. While the standby is down, the deleted rule stays allowed, and
+  the delete keeps its lock on the table, so learned rules are not saved.
 * Pending rules (at most 500) and call counts live in memory only and are
-  lost on restart.
-* Logical replication does not carry rules.
-* Upgrade sql_firewall on standbys before the primary. A standby that cannot
-  read a rule change discards all its rules, so in the "enforcing" mode it
-  then blocks statements until it is upgraded and the primary's rules change
-  again.
-* A rule file that is damaged, or written by another major version or
-  fingerprint version, is renamed to rules.bad and no rules are loaded.
-  Restore a good copy and restart, or learn the rules again.
+  lost on restart, as are learned rules not yet saved.
+* A rule made by another PostgreSQL major version or fingerprint version is
+  ignored.
+* The loader's connection keeps its database from being dropped, unless
+  forced.
 
-The WAL records use the resource manager ID 190. No other extension using
-that ID can be loaded at the same time.
+Superusers can edit the table directly, but use the functions below: they also
+forget rules that are waiting to be saved.
 
 
 Views
@@ -209,7 +227,7 @@ Views
 * sql_firewall.sql_firewall_statements
 
   The rules, with the columns dbname, rolename, kind ('query' or 'utility'), digest, status
-  ('approved' or 'pending'), query and calls. Users other than superusers
+  ('approved', 'learned', waiting to be saved, or 'pending'), query and calls. Users other than superusers
   see the query text and digest of their own rules only.
 
 * sql_firewall.sql_firewall_stat

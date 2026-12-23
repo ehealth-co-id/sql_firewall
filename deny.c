@@ -48,7 +48,8 @@ static fmgr_hook_type prev_fmgr_hook = NULL;
 static bool
 is_active(void)
 {
-	return denied[0] != '\0' && fw_mode != FW_MODE_DISABLED && !creating_extension;
+	return denied[0] != '\0' && fw_mode != FW_MODE_DISABLED &&
+		!creating_extension && !fw_internal;
 }
 
 /* Is the function listed, by name or schema.name? */
