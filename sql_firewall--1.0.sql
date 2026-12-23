@@ -14,7 +14,7 @@ CREATE TABLE sql_firewall.statements (
     kind int NOT NULL CHECK (kind IN (0, 1)),
     digest bytea NOT NULL CHECK (octet_length(digest) = 32),
     fingerprint_version int NOT NULL,
-    pg_version int NOT NULL,
+    pg_version int NOT NULL,    -- major version that made the row
     encoding int NOT NULL,
     query bytea NOT NULL,       -- for display only, in that encoding
     status text NOT NULL
@@ -31,7 +31,7 @@ CREATE TABLE sql_firewall.statements (
     days int NOT NULL DEFAULT 1,            -- on which it was seen
     decided_by name,            -- who approved or refused; NULL if learned
     decided_at timestamptz,
-    PRIMARY KEY (dbname, rolename, kind, digest, fingerprint_version, pg_version)
+    PRIMARY KEY (dbname, rolename, kind, digest, fingerprint_version)
 );
 SELECT pg_catalog.pg_extension_config_dump('sql_firewall.statements', '');
 
@@ -93,7 +93,7 @@ CREATE TABLE sql_firewall.parents (
     pg_version int NOT NULL,
     decided_by name,
     decided_at timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY (dbname, rolename, base, filters, fingerprint_version, pg_version)
+    PRIMARY KEY (dbname, rolename, base, filters, fingerprint_version)
 );
 SELECT pg_catalog.pg_extension_config_dump('sql_firewall.parents', '');
 CREATE TRIGGER changed
@@ -240,8 +240,7 @@ CREATE VIEW sql_firewall.candidates AS
     AND checks = '{}' AND traits = '{}' AND uses_complete
     AND NOT EXISTS (SELECT FROM unnest(uses) u
                     WHERE u NOT LIKE 'select %' AND u NOT LIKE 'function %')
-    AND (rolename <> '' OR cardinality(roles) >= 3)
-    AND pg_version = current_setting('server_version_num')::int / 10000;
+    AND (rolename <> '' OR cardinality(roles) >= 3);
 
 -- Pending statements, candidates and those a check fired on, grouped by what
 -- they use and what fired.
@@ -253,7 +252,6 @@ CREATE VIEW sql_firewall.review AS
            sql_firewall_text(query, encoding) AS query
     FROM sql_firewall.statements
     WHERE status = 'pending'
-      AND pg_version = current_setting('server_version_num')::int / 10000
     UNION ALL
     SELECT c.dbname, c.rolename, 'candidate', c.digest, c.uses, '{}', c.roles,
            c.first_seen, c.last_seen, c.query
@@ -264,8 +262,7 @@ CREATE VIEW sql_firewall.review AS
            first_seen, last_seen,
            sql_firewall_text(query, encoding)
     FROM sql_firewall.statements
-    WHERE status = 'observed' AND checks <> '{}'
-      AND pg_version = current_setting('server_version_num')::int / 10000)
+    WHERE status = 'observed' AND checks <> '{}')
   SELECT w.dbname, w.rolename, w.status, w.uses, w.checks,
          count(*) AS statements,
          (SELECT count(DISTINCT r) FROM waiting x, unnest(x.roles) r

@@ -26,7 +26,7 @@ settle() {
 		[ "$(PGOPTIONS='-c sql_firewall.firewall=disabled' psql -X -q -At -d postgres "$@" -c "
 			WITH m AS (SELECT dbname, rolename, digest, status FROM sql_firewall.sql_firewall_statements),
 			     r AS (SELECT dbname, rolename, digest, status FROM sql_firewall.statements
-			           WHERE pg_version = current_setting('server_version_num')::int / 10000),
+			           WHERE fingerprint_version = 2),
 			     t AS (SELECT dbname, rolename, digest FROM r WHERE status = 'approved'),
 			     a AS (SELECT dbname, rolename, digest FROM m WHERE status = 'approved')
 			SELECT NOT EXISTS (SELECT FROM m WHERE status = 'learned')
@@ -252,7 +252,7 @@ equals 'the firewall does not learn its own SQL' "$(off -c 'SELECT 1' >/dev/null
 sql -U app -c "$q" >/dev/null
 mode disabled
 rule approved "$q" >/dev/null
-sql -c "UPDATE sql_firewall.statements SET pg_version = 1 WHERE convert_from(query, 'UTF8') = '$q'" >/dev/null
+sql -c "UPDATE sql_firewall.statements SET fingerprint_version = 1 WHERE convert_from(query, 'UTF8') = '$q'" >/dev/null
 mode enforcing
 blocked 'another version: ignored' -U app -c "$q"
 if grep -q 'ignores 1 rules made for another version' /tmp/server.log; then ok 'another version: reported'
@@ -261,6 +261,12 @@ mode learning
 sql -U app -c "$q" >/dev/null
 mode enforcing
 allowed 'another version: learned again' -U app -c "$q"
+# Another major PostgreSQL version's rules count, as digests are alike.
+mode disabled
+sql -c "UPDATE sql_firewall.statements SET pg_version = 1 WHERE convert_from(query, 'UTF8') = '$q'" >/dev/null
+sleep 2
+mode enforcing
+allowed 'another major version: still a rule' -U app -c "$q"
 
 # Changes are made in the database that holds the rules.
 mode disabled

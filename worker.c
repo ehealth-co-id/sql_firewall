@@ -228,8 +228,8 @@ add_parents(FwRule **rules, uint64 count, Oid *types, Datum *values)
 
 	if (SPI_execute_with_args("SELECT dbname, rolename, base, filters "
 							  "FROM sql_firewall.parents "
-							  "WHERE fingerprint_version = $1 AND pg_version = $2",
-							  2, types, values, NULL, false, 0) != SPI_OK_SELECT)
+							  "WHERE fingerprint_version = $1",
+							  1, types, values, NULL, false, 0) != SPI_OK_SELECT)
 		elog(ERROR, "sql_firewall could not read the parents");
 	parents = SPI_processed;
 	if (parents == 0)
@@ -268,11 +268,9 @@ load(void)
 {
 	static int64 reported_skipped = 0;
 	static uint32 reported_dropped = 0;
-	Oid			types[2] = {INT4OID, INT4OID};
-	Datum		values[2] = {
-		Int32GetDatum(FW_ENCODING_VERSION),
-		Int32GetDatum(PG_VERSION_NUM / 10000)
-	};
+	/* rules made by any major version count: the digests are alike */
+	Oid			types[1] = {INT4OID};
+	Datum		values[1] = {Int32GetDatum(FW_ENCODING_VERSION)};
 	FwRule	   *rules;
 	uint64		count;
 	uint64		usable = 0;
@@ -281,8 +279,8 @@ load(void)
 
 	if (SPI_execute_with_args("SELECT count(*) FROM sql_firewall.statements "
 							  "WHERE status IN ('approved', 'refused') AND "
-							  "(fingerprint_version <> $1 OR pg_version <> $2)",
-							  2, types, values, NULL, false, 0) != SPI_OK_SELECT)
+							  "fingerprint_version <> $1",
+							  1, types, values, NULL, false, 0) != SPI_OK_SELECT)
 		elog(ERROR, "sql_firewall could not read the rules");
 	skipped = DatumGetInt64(column(0, 1));
 
@@ -292,9 +290,9 @@ load(void)
 							  "coalesce(decided_at::date - date '2000-01-01', 0) "
 							  "FROM sql_firewall.statements "
 							  "WHERE status IN ('approved', 'refused') AND "
-							  "fingerprint_version = $1 AND pg_version = $2 "
+							  "fingerprint_version = $1 "
 							  "ORDER BY 7 DESC",
-							  2, types, values, NULL, false, 0) != SPI_OK_SELECT)
+							  1, types, values, NULL, false, 0) != SPI_OK_SELECT)
 		elog(ERROR, "sql_firewall could not read the rules");
 
 	/* read every row before changing anything, so an error changes nothing */
@@ -566,7 +564,7 @@ save_batch(void)
 								  /* what a learned rule uses is not kept */
 								  "$11, $12, false) "
 								  "ON CONFLICT (dbname, rolename, kind, digest, "
-								  "fingerprint_version, pg_version) DO UPDATE "
+								  "fingerprint_version) DO UPDATE "
 								  "SET status = 'approved', decided_at = now(), "
 								  "traits = excluded.traits, "
 								  "base = excluded.base, filters = excluded.filters, "
@@ -771,7 +769,7 @@ save_seen(void)
 								  "$11, $12, $13, "
 								  "coalesce(string_to_array($14, ', '), '{}'), $15, $16) "
 								  "ON CONFLICT (dbname, rolename, kind, digest, "
-								  "fingerprint_version, pg_version) DO UPDATE SET "
+								  "fingerprint_version) DO UPDATE SET "
 								  "status = CASE WHEN excluded.status = 'pending' "
 								  "THEN 'pending' ELSE s.status END, "
 								  "checks = ARRAY(SELECT DISTINCT c FROM "

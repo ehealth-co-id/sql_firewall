@@ -985,7 +985,8 @@ remember(const Record *record)
 static bool
 is_active(void)
 {
-	return fw_mode != FW_MODE_DISABLED && !fw_emergency_off && !creating_extension && !fw_internal &&
+	return fw_mode != FW_MODE_DISABLED && !fw_emergency_off &&
+		!IsBinaryUpgrade && !creating_extension && !fw_internal &&
 		!IsParallelWorker();
 }
 
@@ -1372,7 +1373,12 @@ _PG_init(void)
 							   PGC_POSTMASTER, 0, NULL, NULL, NULL);
 
 	fw_deny_init();
-	fw_workers_init();
+	/*
+	 * pg_upgrade drops and recreates databases, which a worker connected to
+	 * one would prevent, and it must not have its statements checked.
+	 */
+	if (!IsBinaryUpgrade)
+		fw_workers_init();
 	MarkGUCPrefixReserved("sql_firewall");
 
 	prev_shmem_request_hook = shmem_request_hook;

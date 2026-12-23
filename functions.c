@@ -448,8 +448,8 @@ learn_uses(Oid *types, Datum *values)
 			   "FROM sql_firewall.statements, unnest(uses) u "
 			   "WHERE dbname = $1 AND rolename = $2 AND kind = $3 "
 			   "AND digest = $4 AND fingerprint_version = $5 "
-			   "AND pg_version = $6 ON CONFLICT DO NOTHING",
-			   6, types, values);
+			   "ON CONFLICT DO NOTHING",
+			   5, types, values);
 }
 
 /*
@@ -493,8 +493,8 @@ decide(FunctionCallInfo fcinfo, const char *function, const char *status)
 		here = fw_store_find(&key, &query, &encoding, &checks, uses, &split);
 		there = run("SELECT FROM sql_firewall.statements "
 					"WHERE dbname = $1 AND rolename = $2 AND kind = $3 "
-					"AND digest = $4 AND fingerprint_version = $5 "
-					"AND pg_version = $6", 6, types, values) > 0;
+					"AND digest = $4 AND fingerprint_version = $5",
+					5, types, values) > 0;
 		if (!here && !there)
 			continue;
 		known = true;
@@ -539,7 +539,7 @@ decide(FunctionCallInfo fcinfo, const char *function, const char *status)
 							   "coalesce(pg_catalog.string_to_array($12, ', '), '{}'), "
 							   "$13, $14) "
 							   "ON CONFLICT (dbname, rolename, kind, digest, "
-							   "fingerprint_version, pg_version) DO UPDATE SET "
+							   "fingerprint_version) DO UPDATE SET "
 							   "status = $15, decided_by = current_user, "
 							   "decided_at = pg_catalog.now() "
 							   "WHERE s.status <> $15",
@@ -548,19 +548,19 @@ decide(FunctionCallInfo fcinfo, const char *function, const char *status)
 		}
 		else
 		{
-			Oid			update_types[7] = {NAMEOID, NAMEOID, INT4OID, BYTEAOID,
-			INT4OID, INT4OID, TEXTOID};
-			Datum		update_values[7];
+			Oid			update_types[6] = {NAMEOID, NAMEOID, INT4OID, BYTEAOID,
+			INT4OID, TEXTOID};
+			Datum		update_values[6];
 
-			memcpy(update_values, values, 6 * sizeof(Datum));
-			update_values[6] = CStringGetTextDatum(status);
-			changed = run("UPDATE sql_firewall.statements SET status = $7, "
+			memcpy(update_values, values, 5 * sizeof(Datum));
+			update_values[5] = CStringGetTextDatum(status);
+			changed = run("UPDATE sql_firewall.statements SET status = $6, "
 						  "decided_by = current_user, "
 						  "decided_at = pg_catalog.now() "
 						  "WHERE dbname = $1 AND rolename = $2 AND kind = $3 "
 						  "AND digest = $4 AND fingerprint_version = $5 "
-						  "AND pg_version = $6 AND status <> $7",
-						  7, update_types, update_values) > 0;
+						  "AND status <> $6",
+						  6, update_types, update_values) > 0;
 		}
 		if (changed && approving)
 			learn_uses(types, values);
