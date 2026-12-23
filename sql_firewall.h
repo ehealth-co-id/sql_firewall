@@ -59,6 +59,7 @@ typedef enum FwMode
 	FW_MODE_DISABLED,
 	FW_MODE_LEARNING,
 	FW_MODE_PERMISSIVE,
+	FW_MODE_GUARD,
 	FW_MODE_ENFORCING
 } FwMode;
 
@@ -332,6 +333,7 @@ extern bool fw_plan_fetch(const PlannedStmt *pstmt, uint8 *digest,
 /* risk.c */
 extern uint32 fw_assess_query(const Query *query, List **functions);
 extern char *fw_risk_list(uint32 risks);
+extern uint32 fw_risk_flag(const char *name);
 extern char *fw_trait_list(uint32 risks);
 
 #endif							/* SQL_FIREWALL_H */

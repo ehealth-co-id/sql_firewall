@@ -360,3 +360,13 @@ fw_trait_list(uint32 risks)
 							 trait_names[i].name);
 	return out.len ? out.data : NULL;
 }
+
+/* The flag of a check's name, or 0 if there is no such check. */
+uint32
+fw_risk_flag(const char *name)
+{
+	for (int i = 0; i < lengthof(risk_names); i++)
+		if (strcmp(risk_names[i].name, name) == 0)
+			return risk_names[i].flag;
+	return 0;
+}

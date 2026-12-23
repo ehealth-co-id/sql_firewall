@@ -52,6 +52,12 @@ char	   *fw_sensitive_functions = NULL;
 char	   *fw_database = NULL;
 char	   *fw_rule_set = NULL;
 bool		fw_internal = false;
+static char *fw_guard_checks = NULL;
+
+#define DEFAULT_GUARD_CHECKS "unknown_table, unknown_function, unknown_utility"
+
+/* set while running an EXPLAIN that has no rule */
+static bool explaining_missed = false;
 
 #define DEFAULT_SENSITIVE_FUNCTIONS \
 	"pg_read_file,pg_read_binary_file,pg_stat_file,pg_ls_dir,lo_import," \
@@ -62,6 +68,7 @@ static const struct config_enum_entry mode_options[] = {
 	{"disabled", FW_MODE_DISABLED, false},
 	{"learning", FW_MODE_LEARNING, false},
 	{"permissive", FW_MODE_PERMISSIVE, false},
+	{"guard", FW_MODE_GUARD, false},
 	{"enforcing", FW_MODE_ENFORCING, false},
 	{NULL, 0, false}
 };
@@ -93,6 +100,7 @@ typedef struct Record
 	char	   *query;			/* NULL if there is nothing to record */
 	FwStatus	status;			/* to learn, or observed or pending */
 	uint32		risks;
+	bool		missed;			/* there was no rule for it */
 	FwSplit		split;
 	NameData	role;
 	List	   *uses;			/* of the statement, when learned or noted */
@@ -164,13 +172,16 @@ fw_violation(const char *message, const char *detail_log)
 }
 
 /*
- * A statement that has no rule: warn or fail, depending on the mode.  The
- * client learns nothing but that; the server log says the rest.
+ * A statement that has no rule.  With block, warn or fail, depending on the
+ * mode: the client learns nothing but that.  Without, only note it.  The server
+ * log says the rest either way.
  */
 static void
 reject(const char *reason, FwKind kind, const FwKey *key, const char *text,
-	   uint32 risks)
+	   uint32 risks, bool block)
 {
+	char	   *detail;
+
 	char	   *rule = "";
 	char	   *set = fw_rule_set[0] ?
 		psprintf(", rule set \"%s\"", fw_rule_set) : "";
@@ -190,13 +201,47 @@ reject(const char *reason, FwKind kind, const FwKey *key, const char *text,
 	if (fw_risk_list(risks))
 		rule = psprintf("%s. Risks: %s", rule, fw_risk_list(risks));
 
-	fw_violation("Prohibited SQL statement",
-				 psprintf("%s: role \"%s\" (%u), database \"%s\" (%u)%s, %s statement%s. Statement: %s",
-						  reason, GetUserNameFromId(GetUserId(), false),
-						  GetUserId(), get_database_name(MyDatabaseId),
-						  MyDatabaseId, set,
-						  kind == FW_KIND_UTILITY ? "utility" : "optimizable",
-						  rule, fw_normalize(text)));
+	detail = psprintf("%s: role \"%s\" (%u), database \"%s\" (%u)%s, %s statement%s. Statement: %s",
+					  reason, GetUserNameFromId(GetUserId(), false),
+					  GetUserId(), get_database_name(MyDatabaseId),
+					  MyDatabaseId, set,
+					  kind == FW_KIND_UTILITY ? "utility" : "optimizable",
+					  rule, fw_normalize(text));
+	if (block)
+		fw_violation("Prohibited SQL statement", detail);
+	else
+		ereport(LOG,
+				(errmsg("sql_firewall guard let a statement run that a check fired on"),
+				 errdetail_log("%s", detail),
+				 errhidestmt(true)));
+}
+
+/*
+ * The checks that block in guard mode.  An unknown name was reported when the
+ * setting was made, and is ignored.
+ */
+static uint32
+guard_mask(void)
+{
+	static char *parsed = NULL;
+	static uint32 mask = 0;
+	char	   *names;
+	List	   *list;
+	ListCell   *lc;
+
+	if (parsed && strcmp(parsed, fw_guard_checks) == 0)
+		return mask;
+
+	names = pstrdup(fw_guard_checks);
+	mask = 0;
+	if (SplitIdentifierString(names, ',', &list))
+		foreach(lc, list)
+			mask |= fw_risk_flag(lfirst(lc));
+	if (parsed)
+		pfree(parsed);
+	parsed = MemoryContextStrdup(TopMemoryContext, fw_guard_checks);
+	pfree(names);
+	return mask;
 }
 
 static void
@@ -380,6 +425,7 @@ check_statement(FwKind kind, const uint8 *digest, uint32 risks,
 	char	   *text;
 	FwCheck		check;
 	uint32		checks;
+	bool		blocking;
 
 	record->query = NULL;
 	record->uses = NIL;
@@ -397,7 +443,7 @@ check_statement(FwKind kind, const uint8 *digest, uint32 risks,
 								   get_database_name(MyDatabaseId),
 								   fw_normalize(text))));
 		else
-			reject("statement has no fingerprint", kind, NULL, text, 0);
+			reject("statement has no fingerprint", kind, NULL, text, 0, true);
 		return;
 	}
 
@@ -454,34 +500,46 @@ check_statement(FwKind kind, const uint8 *digest, uint32 risks,
 	if (fw_mode == FW_MODE_LEARNING && fw_rule_set[0] && statement->ddl)
 		record->status = FW_PENDING;
 
-	/* an enforced rejection never gets further, so note it now */
-	if (fw_mode == FW_MODE_ENFORCING)
+	record->missed = true;
+	blocking = fw_mode == FW_MODE_GUARD && (checks & guard_mask()) != 0;
+
+	/* a rejection never gets further, so note it now */
+	if (fw_mode == FW_MODE_ENFORCING || blocking)
 	{
 		record->query = fw_normalize(text);
 		see(record, FW_PENDING);
 		record->query = NULL;
 	}
+
 	/* mostly it has been seen, and then there is nothing to report or note */
-	if (check != FW_IS_REFUSED && fw_mode == FW_MODE_PERMISSIVE &&
+	if (check != FW_IS_REFUSED && !blocking &&
+		(fw_mode == FW_MODE_PERMISSIVE || fw_mode == FW_MODE_GUARD) &&
 		fw_store_seen_again(&record->key, FW_OBSERVED, record->risks,
 							&record->role))
 	{
-		if (checks != 0)
+		if (checks != 0 && fw_mode == FW_MODE_PERMISSIVE)
 			fw_count_warning();
 		return;
 	}
 
 	/*
-	 * When not enforcing, an ordinary statement without a rule passes quietly,
-	 * and what a check finds is reported once for each statement.
+	 * Short of enforcing and of what guard blocks, a statement without a rule
+	 * runs.  What a check finds in it is reported once: to the client in
+	 * permissive mode, to the server log in guard mode.
 	 */
 	if (check == FW_IS_REFUSED)
-		reject("statement is refused", kind, &record->key, text, checks);
-	else if (fw_mode == FW_MODE_ENFORCING ||
-			 (fw_mode == FW_MODE_PERMISSIVE &&
-			  (checks & ~fw_store_seen_checks(&record->key)) != 0))
-		reject("no matching rule", kind, &record->key, text, checks);
-	else if (fw_mode == FW_MODE_PERMISSIVE && checks != 0)
+		reject("statement is refused", kind, &record->key, text, checks, true);
+	else if (fw_mode == FW_MODE_ENFORCING)
+		reject("no matching rule", kind, &record->key, text, checks, true);
+	else if (blocking)
+		reject("blocked by guard", kind, &record->key, text, checks, true);
+	else if (fw_mode != FW_MODE_LEARNING &&
+			 (checks & ~fw_store_seen_checks(&record->key)) != 0)
+		reject((checks & guard_mask()) != 0 ?
+			   "no matching rule, guard would block" : "no matching rule",
+			   kind, &record->key, text, checks,
+			   fw_mode == FW_MODE_PERMISSIVE);
+	else if (checks != 0 && fw_mode == FW_MODE_PERMISSIVE)
 		fw_count_warning();
 
 	/* this has to outlive the statement's own transaction, for VACUUM */
@@ -500,7 +558,8 @@ static void
 learn_objects(const Record *record)
 {
 	bool		learning = fw_mode == FW_MODE_LEARNING;
-	bool		observed = fw_mode == FW_MODE_PERMISSIVE &&
+	bool		observed = (fw_mode == FW_MODE_PERMISSIVE ||
+							fw_mode == FW_MODE_GUARD) &&
 		record->query != NULL && record->status == FW_OBSERVED;
 	ListCell   *lc;
 
@@ -637,6 +696,48 @@ check_query(QueryDesc *queryDesc, Record *record)
 					record);
 }
 
+/*
+ * EXPLAIN plans its query without running it.  If the EXPLAIN had no rule,
+ * the query's tables and functions are judged here.
+ */
+static void
+check_explained(QueryDesc *queryDesc)
+{
+	PlannedStmt *pstmt = queryDesc->plannedstmt;
+	Statement	statement = {queryDesc->sourceText, pstmt->stmt_location,
+	pstmt->stmt_len};
+	uint8		digest[FW_DIGEST_LEN];
+	uint32		risks;
+	List	   *functions;
+	FwSplit		split;
+	FwKey		key;
+	uint32		checks;
+
+	if (!fw_plan_fetch(pstmt, digest, &risks, &functions, &split))
+		return;
+	make_key(&key, FW_KIND_QUERY, digest);
+	if (fw_store_check(&key) == FW_ALLOWED)
+		return;
+	statement.plan = pstmt;
+	statement.functions = functions;
+	collect_uses(&statement);
+	checks = unknown_checks(&key, &statement);
+	if (checks & guard_mask())
+		reject("blocked by guard", FW_KIND_QUERY, &key,
+			   statement_text(&statement), checks, true);
+}
+
+/*
+ * A foreign key's own statements run as the table's owner, whose tables the
+ * owner may never have used.  PostgreSQL makes them from the constraint.
+ */
+static bool
+is_foreign_key_action(void)
+{
+	return (fw_mode == FW_MODE_PERMISSIVE || fw_mode == FW_MODE_GUARD) &&
+		InNoForceRLSOperation();
+}
+
 static void
 fw_ExecutorStart(QueryDesc *queryDesc, int eflags)
 {
@@ -646,8 +747,13 @@ fw_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	 * Parallel workers run a plan the leader already checked.  EXPLAIN without
 	 * ANALYZE executes nothing and was checked as a utility statement.
 	 */
-	if (is_active() && !(eflags & EXEC_FLAG_EXPLAIN_ONLY))
-		check_query(queryDesc, &record);
+	if (is_active() && !is_foreign_key_action())
+	{
+		if (!(eflags & EXEC_FLAG_EXPLAIN_ONLY))
+			check_query(queryDesc, &record);
+		else if (explaining_missed && fw_mode == FW_MODE_GUARD)
+			check_explained(queryDesc);
+	}
 
 	if (prev_ExecutorStart)
 		prev_ExecutorStart(queryDesc, eflags);
@@ -712,12 +818,25 @@ fw_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 						&statement, &record);
 	}
 
-	if (prev_ProcessUtility)
-		prev_ProcessUtility(pstmt, queryString, readOnlyTree, context,
-							params, queryEnv, dest, qc);
-	else
-		standard_ProcessUtility(pstmt, queryString, readOnlyTree, context,
-								params, queryEnv, dest, qc);
+	{
+		bool		save = explaining_missed;
+
+		explaining_missed = record.missed && IsA(parsetree, ExplainStmt);
+		PG_TRY();
+		{
+			if (prev_ProcessUtility)
+				prev_ProcessUtility(pstmt, queryString, readOnlyTree, context,
+									params, queryEnv, dest, qc);
+			else
+				standard_ProcessUtility(pstmt, queryString, readOnlyTree,
+										context, params, queryEnv, dest, qc);
+		}
+		PG_FINALLY();
+		{
+			explaining_missed = save;
+		}
+		PG_END_TRY();
+	}
 
 	remember(&record);
 }
@@ -777,6 +896,28 @@ check_sensitive_functions(char **newval, void **extra, GucSource source)
 	return ok;
 }
 
+/* A mistyped name must not stop the server, but must not go unnoticed. */
+static bool
+check_guard_checks(char **newval, void **extra, GucSource source)
+{
+	char	   *names = pstrdup(*newval);
+	List	   *list;
+	ListCell   *lc;
+
+	if (!SplitIdentifierString(names, ',', &list))
+	{
+		GUC_check_errdetail("Expected a comma-separated list of check names.");
+		return false;
+	}
+	foreach(lc, list)
+		if (fw_risk_flag(lfirst(lc)) == 0)
+			ereport(WARNING,
+					(errmsg("sql_firewall has no check named \"%s\"; it is ignored",
+							(char *) lfirst(lc))));
+	pfree(names);
+	return true;
+}
+
 /* The name has to fit where a database name goes in a rule. */
 static bool
 check_rule_set(char **newval, void **extra, GucSource source)
@@ -833,6 +974,12 @@ _PG_init(void)
 							   PGC_SIGHUP, GUC_LIST_INPUT,
 							   check_sensitive_functions,
 							   assign_sensitive_functions, NULL);
+
+	DefineCustomStringVariable("sql_firewall.guard_checks",
+							   "Checks that block a statement without a rule in guard mode.",
+							   NULL, &fw_guard_checks, DEFAULT_GUARD_CHECKS,
+							   PGC_SUSET, GUC_LIST_INPUT, check_guard_checks,
+							   NULL, NULL);
 
 	DefineCustomStringVariable("sql_firewall.rule_set",
 							   "Sets the shared rule set of a role or database.",

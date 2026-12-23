@@ -29,8 +29,8 @@ CREATE TABLE sql_firewall.statements (
     first_seen date NOT NULL DEFAULT (now() AT TIME ZONE 'UTC'),
     last_seen date NOT NULL DEFAULT (now() AT TIME ZONE 'UTC'),
     days int NOT NULL DEFAULT 1,            -- on which it was seen
-    approved_by name,                       -- NULL if it was learned
-    approved_at timestamptz,
+    decided_by name,            -- who approved or refused; NULL if learned
+    decided_at timestamptz,
     PRIMARY KEY (dbname, rolename, kind, digest, fingerprint_version, pg_version)
 );
 SELECT pg_catalog.pg_extension_config_dump('sql_firewall.statements', '');
@@ -152,6 +152,12 @@ AS 'MODULE_PATHNAME'
 LANGUAGE C STRICT
 SET search_path = pg_catalog, pg_temp;
 
+CREATE FUNCTION sql_firewall_refuse(dbname name, rolename name, digest bytea)
+RETURNS boolean
+AS 'MODULE_PATHNAME'
+LANGUAGE C STRICT
+SET search_path = pg_catalog, pg_temp;
+
 CREATE FUNCTION sql_firewall_delete(dbname name, rolename name, digest bytea)
 RETURNS boolean
 AS 'MODULE_PATHNAME'
@@ -162,4 +168,5 @@ SET search_path = pg_catalog, pg_temp;
 REVOKE ALL ON FUNCTION sql_firewall_reset() FROM PUBLIC;
 REVOKE ALL ON FUNCTION sql_firewall_stat_reset() FROM PUBLIC;
 REVOKE ALL ON FUNCTION sql_firewall_approve(name, name, bytea) FROM PUBLIC;
+REVOKE ALL ON FUNCTION sql_firewall_refuse(name, name, bytea) FROM PUBLIC;
 REVOKE ALL ON FUNCTION sql_firewall_delete(name, name, bytea) FROM PUBLIC;

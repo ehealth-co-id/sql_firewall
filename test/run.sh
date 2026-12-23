@@ -748,7 +748,7 @@ equals 'seen: a rejection is pending' "$(row status "$s1")" pending
 mode disabled
 restart
 equals 'seen: approved after a restart' "$(sql -c "SELECT sql_firewall_approve(dbname, rolename, digest) FROM sql_firewall.statements WHERE status = 'pending'")" t
-equals 'seen: approval records who' "$(row "concat_ws(' ', status, approved_by)" "$s1")" 'approved postgres'
+equals 'seen: approval records who' "$(row "concat_ws(' ', status, decided_by)" "$s1")" 'approved postgres'
 equals 'seen: approval adds objects' "$(sql -c 'SELECT action, name FROM sql_firewall.objects')" 'select|public.seen'
 mode enforcing
 allowed 'seen: allowed once approved' -U app -c "$s1"
@@ -901,6 +901,56 @@ sleep 3
 equals 'flood: limited' "$(off -c "SELECT count(*) FROM sql_firewall.statements WHERE status IN ('observed', 'pending')")" 10000
 mode disabled
 equals 'flood: rules kept' "$(approved)" "$before"
+mode disabled
+sql -c 'SELECT sql_firewall_reset()' >/dev/null
+
+# Guard: a statement without a rule runs unless a chosen check fires.
+mode disabled
+sql -c 'SELECT sql_firewall_reset()' >/dev/null
+sql -c 'CREATE TABLE gt (id int PRIMARY KEY, v text)' -c 'CREATE TABLE unseen (id int)' \
+	-c 'CREATE TABLE gchild (p int REFERENCES gt ON DELETE CASCADE)' \
+	-c "CREATE FUNCTION gfun() RETURNS int LANGUAGE sql STABLE AS 'SELECT 1'" \
+	-c 'INSERT INTO gt VALUES (5, NULL)' -c 'INSERT INTO gchild VALUES (5)' \
+	-c 'GRANT ALL ON gt, unseen, gchild TO app' >/dev/null
+mode learning
+sql -U app -c 'SELECT v FROM gt WHERE id = 1' -c 'DELETE FROM gt WHERE id = 1' -c 'SHOW server_version' >/dev/null
+mode guard
+allowed 'guard: a learned statement' -U app -c 'SELECT v FROM gt WHERE id = 2'
+allowed 'guard: a new statement on known tables' -U app -c 'SELECT id FROM gt'
+allowed 'guard: a flag that does not block by default' -U app -c 'SELECT id FROM gt WHERE id = 1 OR 1 = 1'
+blocked 'guard: unknown table' -U app -c 'SELECT id FROM unseen'
+blocked 'guard: unknown table, again' -U app -c 'SELECT id FROM unseen'
+blocked 'guard: unknown action' -U app -c 'UPDATE gt SET v = v WHERE id = 1'
+blocked 'guard: unknown function' -U app -c 'SELECT gfun()'
+blocked 'guard: unknown utility' -U app -c 'SHOW lock_timeout'
+blocked 'guard: unknown table behind EXPLAIN' -U app -c 'EXPLAIN SELECT id FROM unseen'
+allowed 'guard: transaction control' -U app -c 'START TRANSACTION READ ONLY'
+allowed 'guard: a foreign key cascades' -U app -c 'DELETE FROM gt WHERE id = 5 AND v IS NULL'
+equals 'guard: the cascade happened' "$(off -c 'SELECT count(*) FROM gchild')" 0
+equals 'guard: traffic adds no table' "$(off -c "SELECT count(*) FROM sql_firewall.objects WHERE name IN ('public.unseen', 'public.gfun')")" 0
+equals 'guard: what ran is observed, what did not is pending' \
+	"$(row status 'SELECT id FROM gt') $(row status 'SELECT id FROM unseen')" 'observed pending'
+mode disabled
+sql -c "ALTER ROLE app SET sql_firewall.guard_checks = 'no_where'" >/dev/null
+mode guard
+allowed 'guard_checks: unknown table no longer blocks' -U app -c 'SELECT id, id FROM unseen'
+blocked 'guard_checks: the chosen check blocks' -U app -c 'DELETE FROM gt'
+mode disabled
+out=$(sql -c "ALTER ROLE app SET sql_firewall.guard_checks = 'no_were, union'")
+case $out in *'no check named "no_were"'*) ok 'guard_checks: a mistyped name is reported' ;; *) not_ok 'guard_checks: a mistyped name is reported' "$out" ;; esac
+sql -c 'ALTER ROLE app RESET sql_firewall.guard_checks' >/dev/null
+# refuse QUERY: whatever role ran it
+decide() { sql -c "SELECT sql_firewall_$1(dbname, rolename, digest) FROM sql_firewall.statements WHERE convert_from(query, 'UTF8') = '$2'"; sleep 2; }
+equals 'refuse' "$(decide refuse 'SELECT v FROM gt WHERE id = ?')" t
+equals 'refuse: recorded' "$(row "concat_ws(' ', status, decided_by)" 'SELECT v FROM gt WHERE id = ?')" 'refused postgres'
+mode guard
+blocked 'refused: blocked in guard' -U app -c 'SELECT v FROM gt WHERE id = 2'
+mode enforcing
+blocked 'refused: blocked in enforcing' -U app -c 'SELECT v FROM gt WHERE id = 2'
+mode disabled
+equals 'refuse: then approve' "$(decide approve 'SELECT v FROM gt WHERE id = ?')" t
+mode guard
+allowed 'refuse: allowed again' -U app -c 'SELECT v FROM gt WHERE id = 2'
 mode disabled
 sql -c 'SELECT sql_firewall_reset()' >/dev/null
 

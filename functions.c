@@ -32,6 +32,7 @@
 
 PG_FUNCTION_INFO_V1(sql_firewall_rules);
 PG_FUNCTION_INFO_V1(sql_firewall_approve);
+PG_FUNCTION_INFO_V1(sql_firewall_refuse);
 PG_FUNCTION_INFO_V1(sql_firewall_delete);
 PG_FUNCTION_INFO_V1(sql_firewall_reset);
 PG_FUNCTION_INFO_V1(sql_firewall_stat_warning_count);
@@ -243,24 +244,28 @@ learn_uses(Oid *types, Datum *values)
 			   6, types, values);
 }
 
-/* Approve a statement seen before.  Returns false if it already was. */
-Datum
-sql_firewall_approve(PG_FUNCTION_ARGS)
+/*
+ * A person's decision, "approved" or "refused", about a statement seen before.
+ * Returns false if it was decided so already.
+ */
+static bool
+decide(FunctionCallInfo fcinfo, const char *function, const char *status)
 {
 	FwKey		key;
 	bool		known = false;
-	bool		approved = false;
+	bool		changed = false;
+	bool		approving = strcmp(status, "approved") == 0;
 
-	require_writable("sql_firewall_approve");
+	require_writable(function);
 	key_from_arguments(fcinfo, &key);
 
 	for (key.kind = FW_KIND_QUERY; key.kind <= FW_KIND_UTILITY; key.kind++)
 	{
-		Oid			types[14] = {NAMEOID, NAMEOID, INT4OID, BYTEAOID, INT4OID,
+		Oid			types[15] = {NAMEOID, NAMEOID, INT4OID, BYTEAOID, INT4OID,
 		INT4OID, INT4OID, BYTEAOID, TEXTOID, TEXTARRAYOID, BOOLOID, TEXTOID,
-		BYTEAOID, BYTEAARRAYOID};
-		Datum		values[14];
-		char		nulls[15] = "              ";
+		BYTEAOID, BYTEAARRAYOID, TEXTOID};
+		Datum		values[15];
+		char		nulls[16] = "               ";
 		FwSplit		split;
 		char	   *query;
 		int			encoding;
@@ -285,7 +290,7 @@ sql_firewall_approve(PG_FUNCTION_ARGS)
 		if (!here && !there)
 			continue;
 		known = true;
-		if (!fw_store_has_room(&key))
+		if (approving && !fw_store_has_room(&key))
 			ereport(ERROR,
 					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 					 errmsg("sql_firewall cannot hold more than %d rules",
@@ -314,32 +319,42 @@ sql_firewall_approve(PG_FUNCTION_ARGS)
 			else
 				nulls[12] = 'n';
 			values[13] = fw_split_filters(&split);
+			values[14] = CStringGetTextDatum(status);
 			if (run_with_nulls("INSERT INTO sql_firewall.statements AS s "
 							   "(dbname, rolename, kind, digest, "
 							   "fingerprint_version, pg_version, encoding, "
-							   "query, status, checks, uses, approved_by, approved_at, "
+							   "query, status, checks, uses, decided_by, decided_at, "
 							   "uses_complete, traits, base, filters) "
-							   "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'approved', "
+							   "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $15, "
 							   "coalesce(pg_catalog.string_to_array($9, ', '), '{}'), "
 							   "$10, current_user, pg_catalog.now(), $11, "
 							   "coalesce(pg_catalog.string_to_array($12, ', '), '{}'), "
 							   "$13, $14) "
 							   "ON CONFLICT (dbname, rolename, kind, digest, "
 							   "fingerprint_version, pg_version) DO UPDATE SET "
-							   "status = 'approved', approved_by = current_user, "
-							   "approved_at = pg_catalog.now() "
-							   "WHERE s.status <> 'approved'",
-							   14, types, values, nulls) > 0)
-				approved = true;
+							   "status = $15, decided_by = current_user, "
+							   "decided_at = pg_catalog.now() "
+							   "WHERE s.status <> $15",
+							   15, types, values, nulls) > 0)
+				changed = true;
 		}
-		else if (run("UPDATE sql_firewall.statements SET status = 'approved', "
-					 "approved_by = current_user, approved_at = pg_catalog.now() "
-					 "WHERE dbname = $1 AND rolename = $2 AND kind = $3 "
-					 "AND digest = $4 AND fingerprint_version = $5 "
-					 "AND pg_version = $6 AND status <> 'approved'",
-					 6, types, values) > 0)
-			approved = true;
-		if (approved)
+		else
+		{
+			Oid			update_types[7] = {NAMEOID, NAMEOID, INT4OID, BYTEAOID,
+			INT4OID, INT4OID, TEXTOID};
+			Datum		update_values[7];
+
+			memcpy(update_values, values, 6 * sizeof(Datum));
+			update_values[6] = CStringGetTextDatum(status);
+			changed = run("UPDATE sql_firewall.statements SET status = $7, "
+						  "decided_by = current_user, "
+						  "decided_at = pg_catalog.now() "
+						  "WHERE dbname = $1 AND rolename = $2 AND kind = $3 "
+						  "AND digest = $4 AND fingerprint_version = $5 "
+						  "AND pg_version = $6 AND status <> $7",
+						  7, update_types, update_values) > 0;
+		}
+		if (changed && approving)
 			learn_uses(types, values);
 		break;
 	}
@@ -350,7 +365,21 @@ sql_firewall_approve(PG_FUNCTION_ARGS)
 				 errmsg("sql_firewall has no statement with that digest for role \"%s\" in database \"%s\"",
 						NameStr(key.rolename), NameStr(key.dbname)),
 				 errhint("Run the statement again.")));
-	PG_RETURN_BOOL(approved);
+	return changed;
+}
+
+/* Approve a statement seen before.  Returns false if it already was. */
+Datum
+sql_firewall_approve(PG_FUNCTION_ARGS)
+{
+	PG_RETURN_BOOL(decide(fcinfo, "sql_firewall_approve", "approved"));
+}
+
+/* Refuse one, which is then never allowed nor learned. */
+Datum
+sql_firewall_refuse(PG_FUNCTION_ARGS)
+{
+	PG_RETURN_BOOL(decide(fcinfo, "sql_firewall_refuse", "refused"));
 }
 
 /* Delete a rule of any status.  Returns false if there was none. */
