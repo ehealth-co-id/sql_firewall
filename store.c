@@ -185,6 +185,7 @@ new_entry(const FwKey *key, FwStatus status, const char *query, int len,
 	entry->saved = false;
 	entry->seen = false;
 	pg_atomic_init_u64(&entry->calls, 0);
+	entry->checks = 0;
 	fw->count[status]++;
 	if (status == FW_LEARNED)
 		fw->unsaved++;
@@ -242,6 +243,8 @@ fw_store_check(const FwKey *key)
 	{
 		if (entry->status == FW_APPROVED)
 			result = FW_ALLOWED;
+		else if (entry->status == FW_REFUSED)
+			result = FW_IS_REFUSED;
 		pg_atomic_fetch_add_u64(&entry->calls, 1);
 	}
 	LWLockRelease(fw->lock);
@@ -250,8 +253,8 @@ fw_store_check(const FwKey *key)
 }
 
 /*
- * Copy a statement of any status.  uses, of FW_USES_LEN bytes, and *checks are
- * set only for one without a rule; otherwise they come out empty.
+ * Copy a statement of any status.  uses, of FW_USES_LEN bytes, is set only for
+ * one without a rule; otherwise it comes out empty.
  */
 bool
 fw_store_find(const FwKey *key, char **query, int *encoding, uint32 *checks,
@@ -269,6 +272,7 @@ fw_store_find(const FwKey *key, char **query, int *encoding, uint32 *checks,
 	{
 		*query = pstrdup(entry->query);
 		*encoding = entry->encoding;
+		*checks = entry->checks;
 	}
 	else if ((seen = hash_search(fw_seen, key, HASH_FIND, NULL)))
 	{
@@ -301,7 +305,8 @@ fw_store_has_room(const FwKey *key)
  * refused one is not learned.
  */
 bool
-fw_store_learn(const FwKey *key, const char *query, int encoding)
+fw_store_learn(const FwKey *key, const char *query, int encoding,
+			   uint32 checks)
 {
 	FwEntry    *entry;
 	bool		room = true;
@@ -311,11 +316,14 @@ fw_store_learn(const FwKey *key, const char *query, int encoding)
 	if (entry && is_loaded(entry->status))
 		;
 	else if (entry)
+	{
 		set_status(entry, FW_LEARNED);
+		entry->checks |= checks;
+	}
 	else if (is_full())
 		room = false;
 	else
-		new_entry(key, FW_LEARNED, query, strlen(query), encoding);
+		new_entry(key, FW_LEARNED, query, strlen(query), encoding)->checks = checks;
 	LWLockRelease(fw->lock);
 
 	return room;
@@ -334,9 +342,10 @@ has_role(const FwSeen *seen, const NameData *role)
 
 /* Would noting this again change anything but the count of calls? */
 static bool
-is_news(const FwSeen *seen, FwStatus status, int32 day, const NameData *role)
+is_news(const FwSeen *seen, FwStatus status, int32 day, uint32 checks,
+		const NameData *role)
 {
-	return seen->day != day ||
+	return seen->day != day || (checks & ~seen->checks) != 0 ||
 		(status == FW_PENDING && seen->status == FW_OBSERVED) ||
 		(seen->nroles < FW_MAX_ROLES && !has_role(seen, role));
 }
@@ -382,7 +391,7 @@ fw_store_see(const FwKey *key, FwStatus status, const char *query,
 	if (hash_search(fw_rules, key, HASH_FIND, NULL))
 		done = true;
 	else if ((seen = hash_search(fw_seen, key, HASH_FIND, NULL)) &&
-			 !is_news(seen, status, day, role))
+			 !is_news(seen, status, day, checks, role))
 	{
 		pg_atomic_fetch_add_u64(&seen->calls, 1);
 		done = true;
@@ -406,6 +415,7 @@ fw_store_see(const FwKey *key, FwStatus status, const char *query,
 			seen->saved = false;
 			seen->day = day;
 			seen->nroles = 0;
+			seen->checks = 0;
 			pg_atomic_init_u64(&seen->calls, 0);
 			seen->encoding = encoding;
 			memcpy(seen->data, query, len);
@@ -416,7 +426,7 @@ fw_store_see(const FwKey *key, FwStatus status, const char *query,
 		}
 		if (seen)
 		{
-			if (!is_new && is_news(seen, status, day, role) && seen->saved)
+			if (!is_new && is_news(seen, status, day, checks, role) && seen->saved)
 			{
 				seen->saved = false;
 				fw->unsaved_seen++;
@@ -424,7 +434,7 @@ fw_store_see(const FwKey *key, FwStatus status, const char *query,
 			if (status == FW_PENDING)
 				seen->status = FW_PENDING;
 			seen->day = day;
-			seen->checks = checks;
+			seen->checks |= checks;
 			if (seen->nroles < FW_MAX_ROLES && !has_role(seen, role))
 				seen->roles[seen->nroles++] = *role;
 			memset(FW_SEEN_USES(seen), 0, FW_USES_LEN);
@@ -475,7 +485,8 @@ fw_store_saved_seen(FwSeen *const *copies, int count)
 		FwSeen	   *seen = hash_search(fw_seen, &copy->key, HASH_FIND, NULL);
 
 		if (seen && !seen->saved && seen->status == copy->status &&
-			seen->day == copy->day && seen->nroles == copy->nroles)
+			seen->day == copy->day && seen->nroles == copy->nroles &&
+			seen->checks == copy->checks)
 		{
 			seen->saved = true;
 			fw->unsaved_seen--;
@@ -548,6 +559,7 @@ fw_store_unsaved(FwRule *rules, int limit)
 			continue;
 		rules[n].key = entry->key;
 		rules[n].encoding = entry->encoding;
+		rules[n].checks = entry->checks;
 		rules[n].query = pstrdup(entry->query);
 		rules[n].query_len = strlen(entry->query);
 		if (++n == limit)

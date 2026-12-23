@@ -86,6 +86,7 @@ typedef struct FwEntry
 	bool		saved;			/* learned, and already inserted */
 	bool		seen;			/* used by fw_store_load() */
 	pg_atomic_uint64 calls;
+	uint32		checks;			/* FW_RISK_*, of a learned rule */
 	int			encoding;		/* encoding of query[] */
 	char		query[FLEXIBLE_ARRAY_MEMBER];	/* for display only */
 } FwEntry;
@@ -115,7 +116,8 @@ typedef enum FwCheck
 {
 	FW_ALLOWED,
 	FW_NO_RULE,
-	FW_NOT_LOADED				/* or not refreshed for too long */
+	FW_NOT_LOADED,				/* or not refreshed for too long */
+	FW_IS_REFUSED
 } FwCheck;
 
 /* One rule outside shared memory; query need not be terminated. */
@@ -123,6 +125,7 @@ typedef struct FwRule
 {
 	FwKey		key;
 	bool		refused;
+	uint32		checks;			/* only of one to be saved */
 	int			encoding;
 	const char *query;
 	int			query_len;
@@ -180,7 +183,8 @@ extern FwCheck fw_store_check(const FwKey *key);
 extern bool fw_store_find(const FwKey *key, char **query, int *encoding,
 						  uint32 *checks, char *uses);
 extern bool fw_store_has_room(const FwKey *key);
-extern bool fw_store_learn(const FwKey *key, const char *query, int encoding);
+extern bool fw_store_learn(const FwKey *key, const char *query, int encoding,
+						   uint32 checks);
 extern bool fw_store_see(const FwKey *key, FwStatus status, const char *query,
 						 int encoding, uint32 checks, const char *uses,
 						 int uses_len, const NameData *role);

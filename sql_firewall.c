@@ -321,8 +321,16 @@ check_statement(FwKind kind, const uint8 *digest, uint32 risks,
 		log_decision("allowed", kind, digest, risks, statement);
 		return;
 	}
-	log_decision(check == FW_NOT_LOADED ? "rules not loaded" : "no rule", kind,
+	log_decision(check == FW_NOT_LOADED ? "rules not loaded" :
+				 check == FW_IS_REFUSED ? "refused" : "no rule", kind,
 				 digest, risks, statement);
+
+	/* learning blocks nothing, but learns nothing of a refused statement */
+	if (check == FW_IS_REFUSED && fw_mode == FW_MODE_LEARNING)
+	{
+		record->uses = NIL;
+		return;
+	}
 
 	text = statement_text(statement);
 
@@ -351,7 +359,8 @@ check_statement(FwKind kind, const uint8 *digest, uint32 risks,
 		record->query = NULL;
 	}
 	if (fw_mode != FW_MODE_LEARNING)
-		reject("no matching rule", kind, &record->key, text, risks);
+		reject(check == FW_IS_REFUSED ? "statement is refused" :
+			   "no matching rule", kind, &record->key, text, risks);
 
 	/* this has to outlive the statement's own transaction, for VACUUM */
 	old = MemoryContextSwitchTo(PortalContext ? PortalContext :
@@ -391,7 +400,7 @@ remember(const Record *record)
 	else if (record->status != FW_LEARNED)
 		see(record, record->status);
 	else if (!fw_store_learn(&record->key, record->query,
-							 GetDatabaseEncoding()) &&
+							 GetDatabaseEncoding(), record->risks) &&
 			 fw_store_full_warning_due())
 		ereport(WARNING,
 				(errmsg("sql_firewall cannot learn more than %d rules",

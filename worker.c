@@ -209,6 +209,7 @@ load(void)
 		rule->key.kind = DatumGetInt32(column(i, 3));
 		rule->encoding = DatumGetInt32(column(i, 5));
 		rule->refused = DatumGetBool(column(i, 7));
+		rule->checks = 0;
 		if (VARSIZE_ANY_EXHDR(digest) != FW_DIGEST_LEN ||
 			!PG_VALID_BE_ENCODING(rule->encoding))
 			continue;
@@ -314,8 +315,8 @@ fw_loader_main(Datum arg)
 static bool
 save_batch(void)
 {
-	Oid			types[8] = {NAMEOID, NAMEOID, INT4OID, BYTEAOID, INT4OID,
-	INT4OID, INT4OID, BYTEAOID};
+	Oid			types[9] = {NAMEOID, NAMEOID, INT4OID, BYTEAOID, INT4OID,
+	INT4OID, INT4OID, BYTEAOID, TEXTOID};
 	FwRule	   *rules;
 	MemoryContext old = CurrentMemoryContext;
 	int			count = 0;
@@ -335,7 +336,9 @@ save_batch(void)
 		FwRule	   *rule = &rules[i];
 		bytea	   *digest = palloc(VARHDRSZ + FW_DIGEST_LEN);
 		bytea	   *query = palloc(VARHDRSZ + rule->query_len);
-		Datum		values[8];
+		char	   *checks = fw_risk_list(rule->checks);
+		Datum		values[9];
+		char		nulls[10] = "         ";
 
 		SET_VARSIZE(digest, VARHDRSZ + FW_DIGEST_LEN);
 		memcpy(VARDATA(digest), rule->key.digest, FW_DIGEST_LEN);
@@ -349,18 +352,25 @@ save_batch(void)
 		values[5] = Int32GetDatum(PG_VERSION_NUM / 10000);
 		values[6] = Int32GetDatum(rule->encoding);
 		values[7] = PointerGetDatum(query);
+		if (checks)
+			values[8] = CStringGetTextDatum(checks);
+		else
+			nulls[8] = 'n';
 		/* what was only observed or rejected is learned; refused stays */
 		if (SPI_execute_with_args("INSERT INTO sql_firewall.statements AS s "
 								  "(dbname, rolename, kind, digest, "
 								  "fingerprint_version, pg_version, encoding, "
-								  "query, status, approved_at) "
+								  "query, status, approved_at, checks) "
 								  "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, "
-								  "'approved', now()) "
+								  "'approved', now(), "
+								  "coalesce(string_to_array($9, ', '), '{}')) "
 								  "ON CONFLICT (dbname, rolename, kind, digest, "
 								  "fingerprint_version, pg_version) DO UPDATE "
-								  "SET status = 'approved', approved_at = now() "
+								  "SET status = 'approved', approved_at = now(), "
+								  "checks = ARRAY(SELECT DISTINCT c FROM "
+								  "unnest(s.checks || excluded.checks) c ORDER BY c) "
 								  "WHERE s.status IN ('observed', 'pending')",
-								  8, types, values, NULL, false, 0) != SPI_OK_INSERT)
+								  9, types, values, nulls, false, 0) != SPI_OK_INSERT)
 			elog(ERROR, "sql_firewall could not save a learned rule");
 	}
 	/* the copies live in the transaction's memory: note them before it ends */
@@ -510,7 +520,9 @@ save_seen(void)
 								  "fingerprint_version, pg_version) DO UPDATE SET "
 								  "status = CASE WHEN excluded.status = 'pending' "
 								  "THEN 'pending' ELSE s.status END, "
-								  "checks = excluded.checks, uses = excluded.uses, "
+								  "checks = ARRAY(SELECT DISTINCT c FROM "
+								  "unnest(s.checks || excluded.checks) c ORDER BY c), "
+								  "uses = excluded.uses, "
 								  "roles = (ARRAY(SELECT DISTINCT r FROM "
 								  "unnest(s.roles || excluded.roles) r))[1:3], "
 								  "days = s.days + (s.last_seen < excluded.last_seen)::int, "
@@ -558,7 +570,9 @@ prune_seen(void)
 	begin();
 	if (table_exists())
 	{
-		if (SPI_execute_with_args("DELETE FROM sql_firewall.statements WHERE ctid IN "
+		/* the status is tested again, for a row approved meanwhile */
+		if (SPI_execute_with_args("DELETE FROM sql_firewall.statements "
+								  "WHERE status IN ('observed', 'pending') AND ctid IN "
 								  "(SELECT ctid FROM sql_firewall.statements "
 								  "WHERE status IN ('observed', 'pending') "
 								  "ORDER BY days > 1 DESC, last_seen DESC "

@@ -758,6 +758,19 @@ sleep 2
 equals 'refused: not learned again' "$(row status "$s2")" refused
 mode disabled
 equals 'refused: a person can approve it' "$(change approve "$s2")" t
+sql -c 'CREATE TABLE vetoed (id int)' -c 'GRANT ALL ON vetoed TO app' >/dev/null
+s3='SELECT id FROM vetoed'
+mode permissive
+sql -U app -c "$s3" >/dev/null
+settle
+off -c "UPDATE sql_firewall.statements SET status = 'refused' WHERE convert_from(query, 'UTF8') = '$s3'" >/dev/null
+sleep 2
+mode learning
+sql -U app -c "$s3" >/dev/null
+sleep 2
+equals 'refused: its objects are not learned' "$(off -c "SELECT count(*) FROM sql_firewall.objects WHERE name = 'public.vetoed'")" 0
+sql -U app -c 'DELETE FROM seen' >/dev/null
+equals 'learned: its checks are kept' "$(row checks 'DELETE FROM seen')" '{no_where}'
 # DDL would reach every database and role of a rule set.
 ddl='CREATE TEMP TABLE d (id int)'
 mode learning
