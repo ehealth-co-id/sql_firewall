@@ -30,6 +30,23 @@ CREATE TRIGGER changed
     FOR EACH STATEMENT EXECUTE FUNCTION sql_firewall.rules_changed();
 ALTER TABLE sql_firewall.rules ENABLE ALWAYS TRIGGER changed;
 
+-- The tables, with what is done to them, and the functions that each database
+-- and role, or rule set, is known to use.  Learned in learning mode; may be
+-- edited.
+CREATE TABLE sql_firewall.objects (
+    dbname name NOT NULL,
+    rolename name NOT NULL,
+    action text NOT NULL
+        CHECK (action IN ('select', 'insert', 'update', 'delete', 'function')),
+    name text NOT NULL,         -- qualified, quoted where SQL needs it
+    PRIMARY KEY (dbname, rolename, action, name)
+);
+SELECT pg_catalog.pg_extension_config_dump('sql_firewall.objects', '');
+CREATE TRIGGER changed
+    AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON sql_firewall.objects
+    FOR EACH STATEMENT EXECUTE FUNCTION sql_firewall.rules_changed();
+ALTER TABLE sql_firewall.objects ENABLE ALWAYS TRIGGER changed;
+
 -- Register functions.
 CREATE FUNCTION sql_firewall_reset()
 RETURNS void

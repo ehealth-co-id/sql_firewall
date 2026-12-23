@@ -49,6 +49,7 @@ PG_FUNCTION_INFO_V1(sql_firewall_rules_changed);
 
 static bool reload = true;
 static Oid	rules_oid = InvalidOid;
+static Oid	objects_oid = InvalidOid;
 
 /* Trigger on the rule table: tell the loader, here and on standbys. */
 Datum
@@ -67,7 +68,7 @@ sql_firewall_rules_changed(PG_FUNCTION_ARGS)
 static void
 invalidated(Datum arg, Oid relid)
 {
-	if (relid == InvalidOid || relid == rules_oid)
+	if (relid == InvalidOid || relid == rules_oid || relid == objects_oid)
 		reload = true;
 }
 
@@ -123,7 +124,8 @@ table_exists(void)
 	if (!OidIsValid(schema))
 		return false;
 	rules_oid = get_relname_relid("rules", schema);
-	return OidIsValid(rules_oid);
+	objects_oid = get_relname_relid("objects", schema);
+	return OidIsValid(rules_oid) && OidIsValid(objects_oid);
 }
 
 static void
@@ -224,6 +226,43 @@ load(void)
 	reported_dropped = dropped;
 }
 
+/* The known objects, read like the rules. */
+static void
+load_objects(void)
+{
+	FwObject   *objects;
+	uint64		count;
+	uint64		usable = 0;
+
+	if (SPI_execute("SELECT dbname, rolename, action, name FROM sql_firewall.objects",
+					false, 0) != SPI_OK_SELECT)
+		elog(ERROR, "sql_firewall could not read the known objects");
+	count = SPI_processed;
+	objects = MemoryContextAllocHuge(CurrentMemoryContext,
+									 Max(count, 1) * sizeof(FwObject));
+	for (uint64 i = 0; i < count; i++)
+	{
+		FwKey		owner;
+		char	   *action = TextDatumGetCString(column(i, 3));
+		char	   *name = TextDatumGetCString(column(i, 4));
+		char	   *utf8 = pg_server_to_any(name, strlen(name), PG_UTF8);
+
+		memset(&owner, 0, sizeof(owner));
+		namestrcpy(&owner.dbname, NameStr(*DatumGetName(column(i, 1))));
+		namestrcpy(&owner.rolename, NameStr(*DatumGetName(column(i, 2))));
+		if (strlen(utf8) >= FW_OBJECT_NAME_LEN)
+			continue;
+		for (FwAction a = FW_USE_SELECT; a <= FW_USE_FUNCTION; a++)
+			if (strcmp(action, fw_action_name(a)) == 0)
+			{
+				fw_object_key(&objects[usable].key, &owner, a, utf8);
+				strlcpy(objects[usable].name, utf8, FW_OBJECT_NAME_LEN);
+				usable++;
+			}
+	}
+	fw_store_load_objects(objects, usable);
+}
+
 void
 fw_loader_main(Datum arg)
 {
@@ -243,6 +282,7 @@ fw_loader_main(Datum arg)
 		{
 			reload = false;
 			load();
+			load_objects();
 		}
 		end();
 		MemoryContextSwitchTo(old);
@@ -325,6 +365,47 @@ save_batch(void)
 	return count == SAVE_BATCH;
 }
 
+/* Insert one batch of learned objects.  Returns false when there is none. */
+static bool
+save_objects(void)
+{
+	Oid			types[4] = {NAMEOID, NAMEOID, TEXTOID, TEXTOID};
+	FwObject   *objects = palloc(SAVE_BATCH * sizeof(FwObject));
+	MemoryContext old = CurrentMemoryContext;
+	int			count = 0;
+
+	begin();
+	if (table_exists())
+	{
+		if (SPI_execute("LOCK TABLE sql_firewall.objects IN ROW EXCLUSIVE MODE",
+						false, 0) != SPI_OK_UTILITY)
+			elog(ERROR, "sql_firewall could not lock the known objects");
+		count = fw_store_unsaved_objects(objects, SAVE_BATCH);
+	}
+	for (int i = 0; i < count; i++)
+	{
+		FwObject   *object = &objects[i];
+		Datum		values[4];
+
+		values[0] = NameGetDatum(&object->key.dbname);
+		values[1] = NameGetDatum(&object->key.rolename);
+		values[2] = CStringGetTextDatum(fw_action_name(object->key.action));
+		values[3] = CStringGetTextDatum(pg_any_to_server(object->name,
+														 strlen(object->name),
+														 PG_UTF8));
+		if (SPI_execute_with_args("INSERT INTO sql_firewall.objects "
+								  "VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+								  4, types, values, NULL, false, 0) != SPI_OK_INSERT)
+			elog(ERROR, "sql_firewall could not save a known object");
+	}
+	end();
+	MemoryContextSwitchTo(old);
+	fw_store_saved_objects(objects, count);
+	pfree(objects);
+
+	return count == SAVE_BATCH;
+}
+
 /* Runs on a primary only.  If it fails, only learning is delayed. */
 void
 fw_saver_main(Datum arg)
@@ -337,8 +418,13 @@ fw_saver_main(Datum arg)
 
 	for (;;)
 	{
-		while (fw_store_has_unsaved() && save_batch())
-			CHECK_FOR_INTERRUPTS();
+		if (fw_store_has_unsaved())
+		{
+			while (save_batch())
+				CHECK_FOR_INTERRUPTS();
+			while (save_objects())
+				CHECK_FOR_INTERRUPTS();
+		}
 		nap();
 	}
 }

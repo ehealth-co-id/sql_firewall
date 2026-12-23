@@ -275,8 +275,12 @@ sql_firewall_reset(PG_FUNCTION_ARGS)
 	require_writable("sql_firewall_reset");
 
 	lock_rules();
+	(void) run("LOCK TABLE sql_firewall.objects IN SHARE ROW EXCLUSIVE MODE",
+			   0, NULL, NULL);
 	(void) fw_store_forget(NULL);
+	fw_store_forget_objects();
 	(void) run("DELETE FROM sql_firewall.rules", 0, NULL, NULL);
+	(void) run("DELETE FROM sql_firewall.objects", 0, NULL, NULL);
 	PG_RETURN_VOID();
 }
 

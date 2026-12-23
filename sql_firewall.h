@@ -25,6 +25,9 @@
 #define FW_ENCODING_VERSION	2
 
 #define FW_MAX_PENDING	500
+#define FW_MAX_OBJECTS	20000	/* known tables and functions */
+/* a quoted, qualified name in UTF-8 */
+#define FW_OBJECT_NAME_LEN	264
 /* block if the rules were last known to be current longer ago than this (ms) */
 #define FW_MAX_STALE	10000
 
@@ -96,6 +99,37 @@ typedef struct FwRule
 	int			query_len;
 } FwRule;
 
+/* What a statement does with a table or function */
+typedef enum FwAction
+{
+	FW_USE_SELECT,
+	FW_USE_INSERT,
+	FW_USE_UPDATE,
+	FW_USE_DELETE,
+	FW_USE_FUNCTION
+} FwAction;
+
+typedef struct FwUse
+{
+	FwAction	action;
+	char	   *name;			/* qualified, in UTF-8 */
+} FwUse;
+
+/* A known object, hashed as raw bytes like FwKey. */
+typedef struct FwObjectKey
+{
+	NameData	dbname;
+	NameData	rolename;
+	uint32		action;
+	uint8		digest[FW_DIGEST_LEN];	/* of the name */
+} FwObjectKey;
+
+typedef struct FwObject
+{
+	FwObjectKey key;
+	char		name[FW_OBJECT_NAME_LEN];
+} FwObject;
+
 /* GUC variables */
 extern bool fw_log_decisions;
 extern int	fw_mode;
@@ -124,6 +158,13 @@ extern int	fw_store_unsaved(FwRule *rules, int limit);
 extern void fw_store_saved(const FwRule *rules, int count);
 extern uint32 fw_store_load(const FwRule *rules, uint64 count);
 extern void fw_store_synced(void);
+extern void fw_object_key(FwObjectKey *key, const FwKey *owner,
+						  FwAction action, const char *name);
+extern bool fw_store_learn_object(const FwObjectKey *key, const char *name);
+extern int	fw_store_unsaved_objects(FwObject *objects, int limit);
+extern void fw_store_saved_objects(const FwObject *objects, int count);
+extern void fw_store_load_objects(const FwObject *objects, uint64 count);
+extern void fw_store_forget_objects(void);
 extern void fw_store_foreach(void (*callback) (FwEntry *entry, void *arg),
 							 void *arg);
 extern bool fw_store_full_warning_due(void);
@@ -155,7 +196,9 @@ extern bool fw_fingerprint_utility(const Node *stmt, const char *statement,
 extern void fw_sha256(const char *data, int len, uint8 *digest);
 
 /* facts.c */
-extern char *fw_describe_uses(const PlannedStmt *pstmt, const List *functions);
+extern List *fw_collect_uses(const PlannedStmt *pstmt, const List *functions);
+extern const char *fw_action_name(FwAction action);
+extern char *fw_uses_text(const List *uses);
 
 /* plancarry.c */
 extern void fw_plan_attach(PlannedStmt *pstmt, const uint8 *digest,

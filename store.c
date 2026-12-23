@@ -29,6 +29,8 @@ typedef struct FwShared
 	LWLock	   *lock;			/* protects the hash table and the counts */
 	int			count[3];		/* entries of each FwStatus */
 	int			unsaved;		/* learned entries not yet inserted */
+	int			objects;		/* entries of fw_objects */
+	int			unsaved_objects;
 	pg_atomic_uint64 synced;	/* when the rules were last current; 0 never */
 	pg_atomic_uint64 full_warned;	/* last warning that the rules are full */
 	pg_atomic_uint64 warnings;
@@ -37,6 +39,16 @@ typedef struct FwShared
 
 static FwShared *fw = NULL;
 static HTAB *fw_rules = NULL;
+static HTAB *fw_objects = NULL;
+
+typedef struct ObjectEntry
+{
+	FwObjectKey key;			/* must be first */
+	bool		approved;		/* in the table */
+	bool		saved;			/* learned, and already inserted */
+	bool		seen;			/* used by fw_store_load_objects() */
+	char		name[FW_OBJECT_NAME_LEN];
+} ObjectEntry;
 
 static Size
 entry_size(void)
@@ -56,6 +68,8 @@ fw_store_shmem_request(void)
 	RequestAddinShmemSpace(add_size(MAXALIGN(sizeof(FwShared)),
 									hash_estimate_size(table_size(),
 													   entry_size())));
+	RequestAddinShmemSpace(hash_estimate_size(FW_MAX_OBJECTS,
+											  sizeof(ObjectEntry)));
 	RequestNamedLWLockTranche("sql_firewall", 1);
 }
 
@@ -85,6 +99,13 @@ fw_store_shmem_startup(void)
 							 table_size(),	/* initial size */
 #endif
 							 &info, HASH_ELEM | HASH_BLOBS);
+	info.keysize = sizeof(FwObjectKey);
+	info.entrysize = sizeof(ObjectEntry);
+	fw_objects = ShmemInitHash("sql_firewall objects", FW_MAX_OBJECTS,
+#if PG_VERSION_NUM < 190000
+							   FW_MAX_OBJECTS,
+#endif
+							   &info, HASH_ELEM | HASH_BLOBS);
 
 	LWLockRelease(AddinShmemInitLock);
 }
@@ -289,7 +310,7 @@ fw_store_has_unsaved(void)
 	bool		result;
 
 	LWLockAcquire(fw->lock, LW_SHARED);
-	result = fw->unsaved > 0;
+	result = fw->unsaved > 0 || fw->unsaved_objects > 0;
 	LWLockRelease(fw->lock);
 
 	return result;
@@ -391,6 +412,171 @@ fw_store_load(const FwRule *rules, uint64 count)
 	LWLockRelease(fw->lock);
 
 	return dropped;
+}
+
+/* ---------------- known objects ---------------- */
+
+void
+fw_object_key(FwObjectKey *key, const FwKey *owner, FwAction action,
+			  const char *name)
+{
+	memset(key, 0, sizeof(*key));
+	key->dbname = owner->dbname;
+	key->rolename = owner->rolename;
+	key->action = action;
+	fw_sha256(name, strlen(name), key->digest);
+}
+
+/* The caller holds the lock exclusively; NULL if there is no room. */
+static ObjectEntry *
+new_object(const FwObjectKey *key, const char *name)
+{
+	ObjectEntry *entry;
+
+	if (fw->objects >= FW_MAX_OBJECTS)
+		return NULL;
+	entry = hash_search(fw_objects, key, HASH_ENTER, NULL);
+	entry->approved = entry->saved = entry->seen = false;
+	strlcpy(entry->name, name, sizeof(entry->name));
+	fw->objects++;
+	return entry;
+}
+
+/* Queue an object for saving.  Returns false if there is no room. */
+bool
+fw_store_learn_object(const FwObjectKey *key, const char *name)
+{
+	ObjectEntry *entry;
+	bool		known;
+	bool		room = true;
+
+	/* mostly it is already known, which needs no exclusive lock */
+	LWLockAcquire(fw->lock, LW_SHARED);
+	entry = hash_search(fw_objects, key, HASH_FIND, NULL);
+	known = entry && entry->approved;
+	LWLockRelease(fw->lock);
+	if (known)
+		return true;
+
+	LWLockAcquire(fw->lock, LW_EXCLUSIVE);
+	entry = hash_search(fw_objects, key, HASH_FIND, NULL);
+	if (!entry)
+	{
+		if (new_object(key, name))
+			fw->unsaved_objects++;
+		else
+			room = false;
+	}
+	else if (!entry->approved && entry->saved)
+	{
+		/* saved but not loaded yet: its row may be gone, so save again */
+		entry->saved = false;
+		fw->unsaved_objects++;
+	}
+	LWLockRelease(fw->lock);
+
+	return room;
+}
+
+int
+fw_store_unsaved_objects(FwObject *objects, int limit)
+{
+	HASH_SEQ_STATUS seq;
+	ObjectEntry *entry;
+	int			n = 0;
+
+	LWLockAcquire(fw->lock, LW_SHARED);
+	hash_seq_init(&seq, fw_objects);
+	while ((entry = hash_seq_search(&seq)) != NULL)
+	{
+		if (entry->approved || entry->saved)
+			continue;
+		objects[n].key = entry->key;
+		strlcpy(objects[n].name, entry->name, sizeof(objects[n].name));
+		if (++n == limit)
+		{
+			hash_seq_term(&seq);
+			break;
+		}
+	}
+	LWLockRelease(fw->lock);
+
+	return n;
+}
+
+void
+fw_store_saved_objects(const FwObject *objects, int count)
+{
+	LWLockAcquire(fw->lock, LW_EXCLUSIVE);
+	for (int i = 0; i < count; i++)
+	{
+		ObjectEntry *entry = hash_search(fw_objects, &objects[i].key,
+										 HASH_FIND, NULL);
+
+		if (entry && !entry->approved && !entry->saved)
+		{
+			entry->saved = true;
+			fw->unsaved_objects--;
+		}
+	}
+	LWLockRelease(fw->lock);
+}
+
+static void
+remove_object(ObjectEntry *entry)
+{
+	if (!entry->approved && !entry->saved)
+		fw->unsaved_objects--;
+	fw->objects--;
+	hash_search(fw_objects, &entry->key, HASH_REMOVE, NULL);
+}
+
+/* Make the known objects those of the table, keeping unsaved ones. */
+void
+fw_store_load_objects(const FwObject *objects, uint64 count)
+{
+	HASH_SEQ_STATUS seq;
+	ObjectEntry *entry;
+
+	LWLockAcquire(fw->lock, LW_EXCLUSIVE);
+	hash_seq_init(&seq, fw_objects);
+	while ((entry = hash_seq_search(&seq)) != NULL)
+		entry->seen = false;
+	for (uint64 i = 0; i < count; i++)
+		if ((entry = hash_search(fw_objects, &objects[i].key, HASH_FIND, NULL)))
+			entry->seen = true;
+	hash_seq_init(&seq, fw_objects);
+	while ((entry = hash_seq_search(&seq)) != NULL)
+		if (entry->approved && !entry->seen)
+			remove_object(entry);
+
+	for (uint64 i = 0; i < count; i++)
+	{
+		entry = hash_search(fw_objects, &objects[i].key, HASH_FIND, NULL);
+		if (!entry)
+			entry = new_object(&objects[i].key, objects[i].name);
+		if (!entry)
+			continue;
+		if (!entry->approved && !entry->saved)
+			fw->unsaved_objects--;
+		entry->approved = true;
+	}
+	LWLockRelease(fw->lock);
+}
+
+/* Forget the objects that are not in the table. */
+void
+fw_store_forget_objects(void)
+{
+	HASH_SEQ_STATUS seq;
+	ObjectEntry *entry;
+
+	LWLockAcquire(fw->lock, LW_EXCLUSIVE);
+	hash_seq_init(&seq, fw_objects);
+	while ((entry = hash_seq_search(&seq)) != NULL)
+		if (!entry->approved)
+			remove_object(entry);
+	LWLockRelease(fw->lock);
 }
 
 /* The approved rules are current as of now. */

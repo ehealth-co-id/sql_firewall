@@ -76,7 +76,7 @@ typedef struct Statement
 	const char *source;
 	int			location;
 	int			len;
-	const char *uses;			/* tables and functions, to be logged */
+	List	   *uses;			/* FwUse, when logged or learned */
 } Statement;
 
 /* What to remember about a statement once it has passed the other checks. */
@@ -84,6 +84,7 @@ typedef struct Record
 {
 	FwKey		key;
 	char	   *query;			/* NULL if there is nothing to record */
+	List	   *uses;			/* objects to learn */
 } Record;
 
 /* Copy one statement out of its source string. */
@@ -216,10 +217,11 @@ log_decision(const char *decision, FwKind kind, const uint8 *digest,
 					hex, text),
 			 fw_risk_list(risks) && statement->uses ?
 			 errdetail("Risks: %s\nUses: %s", fw_risk_list(risks),
-					   statement->uses) :
+					   fw_uses_text(statement->uses)) :
 			 fw_risk_list(risks) ?
 			 errdetail("Risks: %s", fw_risk_list(risks)) :
-			 statement->uses ? errdetail("Uses: %s", statement->uses) : 0,
+			 statement->uses ?
+			 errdetail("Uses: %s", fw_uses_text(statement->uses)) : 0,
 			 errhidestmt(true),
 			 errhidecontext(true)));
 }
@@ -238,6 +240,7 @@ check_statement(FwKind kind, const uint8 *digest, uint32 risks,
 	FwCheck		check;
 
 	record->query = NULL;
+	record->uses = NIL;
 
 	if (digest == NULL)
 	{
@@ -257,6 +260,9 @@ check_statement(FwKind kind, const uint8 *digest, uint32 risks,
 	}
 
 	make_key(&record->key, kind, digest);
+	/* learned whether or not the statement has or gets a rule */
+	if (fw_mode == FW_MODE_LEARNING)
+		record->uses = statement->uses;
 	check = fw_store_check(&record->key);
 	if (check == FW_ALLOWED)
 	{
@@ -295,6 +301,24 @@ check_statement(FwKind kind, const uint8 *digest, uint32 risks,
 static void
 remember(const Record *record)
 {
+	ListCell   *lc;
+
+	foreach(lc, record->uses)
+	{
+		const FwUse *use = lfirst(lc);
+		FwObjectKey key;
+
+		/* a standby can't write */
+		if (RecoveryInProgress())
+			break;
+		fw_object_key(&key, &record->key, use->action, use->name);
+		if (!fw_store_learn_object(&key, use->name) &&
+			fw_store_full_warning_due())
+			ereport(WARNING,
+					(errmsg("sql_firewall cannot know more than %d tables and functions",
+							FW_MAX_OBJECTS)));
+	}
+
 	if (record->query == NULL)
 		return;
 
@@ -372,8 +396,15 @@ check_query(QueryDesc *queryDesc, Record *record)
 	List	   *functions;
 	bool		known = fw_plan_fetch(pstmt, digest, &risks, &functions);
 
-	if (fw_log_decisions)
-		statement.uses = fw_describe_uses(pstmt, functions);
+	if (fw_log_decisions || fw_mode == FW_MODE_LEARNING)
+	{
+		/* has to outlive the statement's own transaction, like the query */
+		MemoryContext old = MemoryContextSwitchTo(PortalContext ? PortalContext :
+												  CurrentMemoryContext);
+
+		statement.uses = fw_collect_uses(pstmt, functions);
+		MemoryContextSwitchTo(old);
+	}
 
 	check_statement(FW_KIND_QUERY, known ? digest : NULL, risks, &statement,
 					record);

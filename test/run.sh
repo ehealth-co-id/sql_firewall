@@ -680,6 +680,11 @@ uses 'function public.twice' 'SELECT twice(2)'
 uses 'function pg_catalog.pg_sleep' 'SELECT pg_sleep(0)'
 uses 'function pg_catalog.now' 'SELECT now()'
 uses '' 'CREATE TEMP TABLE scratch (id int); SELECT id FROM scratch'
+# Learning keeps them as known objects.
+settle
+equals 'objects: learned' "$(sql -c "SELECT string_agg(action || ' ' || name, ', ' ORDER BY name, action) FROM sql_firewall.objects WHERE name IN ('public.risky', 'public.twice', 'public.notes')")" \
+	'select public.notes, delete public.risky, insert public.risky, select public.risky, update public.risky, function public.twice'
+equals 'objects: none for a temporary table' "$(sql -c "SELECT count(*) FROM sql_firewall.objects WHERE name LIKE '%scratch%'")" 0
 # A generic plan carries the flags of the statement it was made from.
 lines=$(wc -l </tmp/server.log)
 PGOPTIONS='-c sql_firewall.firewall=learning -c sql_firewall.log_decisions=on -c plan_cache_mode=force_generic_plan' \
@@ -690,6 +695,8 @@ lines=$(wc -l </tmp/server.log)
 blocked 'risk: rejected' -c 'UPDATE risky SET id = 0'
 equals 'risk: rejection logs it' "$(tail -n +$((lines + 1)) /tmp/server.log | grep -c 'Risks: no_where')" 1
 mode disabled
+
+equals 'objects: forgotten by a reset' "$(sql -c 'SELECT sql_firewall_reset()' -c 'SELECT count(*) FROM sql_firewall.objects' | tail -1)" 0
 
 pg_ctl stop -s -m fast
 

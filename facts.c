@@ -2,7 +2,7 @@
  *
  * facts.c
  *		What a statement touches: its tables with what it does to them, and
- *		the functions it calls.  For now they are only logged.
+ *		the functions it calls.  Learning records them as known objects.
  *
  * Tables come from the plan's range table, when the statement starts.  A table
  * reached through a view is left out: the view is what the statement used, and
@@ -15,6 +15,7 @@
 #include "postgres.h"
 
 #include "catalog/namespace.h"
+#include "mb/pg_wchar.h"
 #include "nodes/parsenodes.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
@@ -34,20 +35,26 @@ object_name(Oid nsp, const char *name)
 }
 
 static void
-add_use(StringInfo out, const char *action, const char *name)
+add_use(List **uses, FwAction action, const char *name)
 {
-	char	   *use = psprintf("%s %s", action, name);
+	FwUse	   *use;
+	ListCell   *lc;
+	char	   *utf8 = pg_server_to_any(name, strlen(name), PG_UTF8);
 
+	/* too long to keep, which only names of many non-ASCII bytes are */
+	if (strlen(utf8) >= FW_OBJECT_NAME_LEN)
+		return;
 	/* a statement may name a table twice */
-	if (out->len > 0)
+	foreach(lc, *uses)
 	{
-		char	   *all = psprintf(", %s,", out->data);
-
-		if (strstr(all, psprintf(", %s,", use)))
+		use = lfirst(lc);
+		if (use->action == action && strcmp(use->name, utf8) == 0)
 			return;
-		appendStringInfoString(out, ", ");
 	}
-	appendStringInfoString(out, use);
+	use = palloc(sizeof(FwUse));
+	use->action = action;
+	use->name = pstrdup(utf8);
+	*uses = lappend(*uses, use);
 }
 
 /*
@@ -55,7 +62,7 @@ add_use(StringInfo out, const char *action, const char *name)
  * FOR SHARE ask for UPDATE too, but change no column.
  */
 static void
-add_table(StringInfo out, Oid relid, AclMode perms, const Bitmapset *updated)
+add_table(List **uses, Oid relid, AclMode perms, const Bitmapset *updated)
 {
 	const char *name;
 	Oid			nsp = get_rel_namespace(relid);
@@ -67,26 +74,24 @@ add_table(StringInfo out, Oid relid, AclMode perms, const Bitmapset *updated)
 	if (name == NULL)
 		return;
 	if (perms & ACL_SELECT)
-		add_use(out, "select", name);
+		add_use(uses, FW_USE_SELECT, name);
 	if (perms & ACL_INSERT)
-		add_use(out, "insert", name);
+		add_use(uses, FW_USE_INSERT, name);
 	if ((perms & ACL_UPDATE) && !bms_is_empty(updated))
-		add_use(out, "update", name);
+		add_use(uses, FW_USE_UPDATE, name);
 	if (perms & ACL_DELETE)
-		add_use(out, "delete", name);
+		add_use(uses, FW_USE_DELETE, name);
 }
 
 /*
- * The uses of a statement about to start, separated by commas; NULL if none.
+ * The uses of a statement about to start, as a list of FwUse.
  * functions holds the OIDs collected when it was planned.  Reads catalogs.
  */
-char *
-fw_describe_uses(const PlannedStmt *pstmt, const List *functions)
+List *
+fw_collect_uses(const PlannedStmt *pstmt, const List *functions)
 {
-	StringInfoData out;
+	List	   *uses = NIL;
 	ListCell   *lc;
-
-	initStringInfo(&out);
 
 	/*
 	 * Entries without permissions of their own are partitions and inheritance
@@ -98,7 +103,7 @@ fw_describe_uses(const PlannedStmt *pstmt, const List *functions)
 		const RTEPermissionInfo *info = lfirst_node(RTEPermissionInfo, lc);
 
 		if (!OidIsValid(info->checkAsUser))
-			add_table(&out, info->relid, info->requiredPerms,
+			add_table(&uses, info->relid, info->requiredPerms,
 					  info->updatedCols);
 	}
 #else
@@ -107,7 +112,7 @@ fw_describe_uses(const PlannedStmt *pstmt, const List *functions)
 		const RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
 
 		if (OidIsValid(rte->relid) && !OidIsValid(rte->checkAsUser))
-			add_table(&out, rte->relid, rte->requiredPerms, rte->updatedCols);
+			add_table(&uses, rte->relid, rte->requiredPerms, rte->updatedCols);
 	}
 #endif
 
@@ -118,7 +123,39 @@ fw_describe_uses(const PlannedStmt *pstmt, const List *functions)
 									   get_func_name(funcid));
 
 		if (name)
-			add_use(&out, "function", name);
+			add_use(&uses, FW_USE_FUNCTION, name);
 	}
-	return out.len ? out.data : NULL;
+	return uses;
+}
+
+const char *
+fw_action_name(FwAction action)
+{
+	static const char *const names[] = {
+		"select", "insert", "update", "delete", "function"
+	};
+
+	return names[action];
+}
+
+/* The uses as they are logged, or NULL if there are none. */
+char *
+fw_uses_text(const List *uses)
+{
+	StringInfoData out;
+	ListCell   *lc;
+
+	if (uses == NIL)
+		return NULL;
+	initStringInfo(&out);
+	foreach(lc, uses)
+	{
+		const FwUse *use = lfirst(lc);
+
+		appendStringInfo(&out, "%s%s %s", out.len ? ", " : "",
+						 fw_action_name(use->action),
+						 pg_any_to_server(use->name, strlen(use->name),
+										  PG_UTF8));
+	}
+	return out.data;
 }
