@@ -17,7 +17,8 @@ fingerprint is in [fingerprint-design.md](fingerprint-design.md).
 
 | File | Role |
 |---|---|
-| `sql_firewall.c` | hooks, settings and the decision |
+| `sql_firewall.c` | hooks, settings, and reporting and recording what was decided |
+| `decide.c` | whether a statement may run, by mode; no side effects |
 | `fingerprint.c` | canonical encoding of a query tree, and its SHA-256 |
 | `plancarry.c` | carries the digest on a `PlannedStmt` |
 | `normalize.c` | display text; drives the core scanner |

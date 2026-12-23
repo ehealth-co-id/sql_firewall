@@ -163,6 +163,14 @@ typedef enum FwCheck
 	FW_IS_REFUSED
 } FwCheck;
 
+/* What happens to a statement */
+typedef enum FwAct
+{
+	FW_ACT_RUN,
+	FW_ACT_REPORT,				/* run it, and say what was found */
+	FW_ACT_BLOCK
+} FwAct;
+
 /* One rule outside shared memory; query need not be terminated. */
 typedef struct FwRule
 {
@@ -292,6 +300,10 @@ typedef enum FwVerdict
 	FW_TPL_UNCONFIRMED,
 	FW_TPL_FITS
 } FwVerdict;
+
+/* decide.c */
+extern FwAct fw_decide(FwMode mode, FwCheck check, bool templated,
+					   uint32 checks, uint32 guard);
 
 /* template.c */
 extern void fw_template_describe(const FwMember *members, int count,

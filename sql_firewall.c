@@ -1,7 +1,7 @@
 /*-------------------------------------------------------------------------
  *
  * sql_firewall.c
- *		Module setup, hooks and the allow/block decision.
+ *		Module setup, hooks, and what follows from each decision.
  *
  * Statements are checked before they run: optimizable statements in
  * ExecutorStart, utility statements in ProcessUtility.  An optimizable
@@ -694,21 +694,170 @@ template_refusal(const Record *record, const Statement *statement)
 		"table not enabled";
 }
 
+/* A statement that can't be told from others: no rule can allow it. */
+static void
+reject_unfingerprinted(FwKind kind, const Statement *statement)
+{
+	char	   *text = statement_text(statement);
+
+	if (fw_mode == FW_MODE_LEARNING)
+		ereport(WARNING,
+				(errmsg("sql_firewall cannot learn this statement"),
+				 errdetail("It could not be fingerprinted; the server log says why."),
+				 errdetail_log("It could not be fingerprinted. Role \"%s\", database \"%s\". Statement: %s",
+							   GetUserNameFromId(GetUserId(), false),
+							   get_database_name(MyDatabaseId),
+							   fw_normalize(text))));
+	else
+		reject("statement has no fingerprint", kind, NULL, text, 0, true);
+}
+
+/* Keep the text for remember(). */
+static void
+keep_text(Record *record, const char *text)
+{
+	/* this has to outlive the statement's own transaction, for VACUUM */
+	MemoryContext old = MemoryContextSwitchTo(PortalContext ? PortalContext :
+											  CurrentMemoryContext);
+
+	record->query = pstrdup(fw_normalize(text));
+	MemoryContextSwitchTo(old);
+}
+
 /*
- * Decide about a statement before it runs; digest is NULL if it has none.
- * The text is copied only if there is no rule.  In learning and permissive
- * mode *record says what to remember after PostgreSQL has accepted it.
+ * Fill in what to remember of a statement without a rule, and count the checks
+ * that fire on it.  Returns those.
+ */
+static uint32
+assess_missed(uint32 risks, Statement *statement, Record *record)
+{
+	uint32		checks = risks & ~(FW_RISK_ASSESSED | FW_TRAITS);
+
+	record->role = *my_role_name();
+	collect_uses(statement, &record->key);
+	if (is_commented(statement))
+		checks |= FW_RISK_COMMENT;
+	/* while learning everything is new */
+	if (fw_mode != FW_MODE_LEARNING)
+		checks |= unknown_checks(&record->key, statement);
+	count_checks(NameStr(record->role), checks);
+
+	record->risks = checks | (risks & FW_TRAITS);
+	record->uses = statement->uses;
+	record->missed = true;
+	record->status = fw_mode == FW_MODE_LEARNING ? FW_LEARNED : FW_OBSERVED;
+	/* DDL would reach every database and role of the set: a person decides */
+	if (fw_mode == FW_MODE_LEARNING && fw_rule_set[0] && statement->ddl)
+		record->status = FW_PENDING;
+	return checks;
+}
+
+/*
+ * Say what was decided about a statement without a rule; doesn't return if it
+ * is blocked.  What a check finds in one that runs is reported once: to the
+ * client in permissive mode, to the server log in guard mode.  why is the
+ * reason that no template allows it, if that was asked.
+ */
+static void
+report_missed(FwAct act, FwCheck check, FwKind kind, const FwKey *key,
+			  const char *text, uint32 checks, const char *why)
+{
+	if (act == FW_ACT_RUN)
+		return;
+	if (check == FW_IS_REFUSED)
+		reject("statement is refused", kind, key, text, checks, true);
+	else if (act == FW_ACT_BLOCK && fw_mode == FW_MODE_GUARD)
+		reject("blocked by guard", kind, key, text, checks, true);
+	else if (act == FW_ACT_BLOCK)
+		reject(why ? psprintf("no matching rule (template: %s)", why) :
+			   "no matching rule", kind, key, text, checks, true);
+	else if ((checks & ~fw_store_seen_checks(key)) != 0)
+		reject((checks & guard_mask()) != 0 ?
+			   "no matching rule, guard would block" : "no matching rule",
+			   kind, key, text, checks, fw_mode == FW_MODE_PERMISSIVE);
+	else if (fw_mode == FW_MODE_PERMISSIVE)
+		fw_count_warning();
+}
+
+/* The log-only form of templates: what enforcing would let through. */
+static void
+report_template(const Record *record, const Statement *statement,
+				const char *text, uint32 checks)
+{
+	const char *reason = template_refusal(record, statement);
+
+	/* no table is enabled at first, and what would fit is wanted then */
+	if (reason == NULL)
+		reason = "a template would allow it";
+	else if (strcmp(reason, "table not enabled") == 0)
+		reason = "a template would allow it, if its tables were enabled";
+	else
+		return;
+	note_recent(reason, FW_KIND_QUERY, &record->key, text, checks, false);
+	ereport(LOG,
+			(errmsg("sql_firewall: %s: %s", reason, fw_normalize(text)),
+			 errhidestmt(true)));
+}
+
+/* Decide about a statement that no rule allows, report it and record it. */
+static void
+check_missed(FwCheck check, FwKind kind, const uint8 *digest, uint32 risks,
+			 Statement *statement, Record *record)
+{
+	uint32		checks = assess_missed(risks, statement, record);
+	bool		templated = false;
+	const char *why = NULL;
+	char	   *text;
+	FwAct		act;
+
+	/* when enforcing, a parent or a template may still allow it */
+	if (fw_mode == FW_MODE_ENFORCING && check == FW_NO_RULE &&
+		kind == FW_KIND_QUERY)
+	{
+		why = template_refusal(record, statement);
+		templated = why == NULL;
+	}
+	act = fw_decide(fw_mode, check, templated, checks, guard_mask());
+
+	if (templated)
+		log_decision("allowed by template", kind, digest, risks, statement);
+
+	/* a rejection never gets further, so note it now */
+	if (act == FW_ACT_BLOCK)
+	{
+		record->query = fw_normalize(statement_text(statement));
+		see(record, FW_PENDING);
+		record->query = NULL;
+	}
+	/* mostly it has been seen, and then there is nothing to report or note */
+	else if (check != FW_IS_REFUSED &&
+			 (fw_mode == FW_MODE_PERMISSIVE || fw_mode == FW_MODE_GUARD) &&
+			 fw_store_seen_again(&record->key, FW_OBSERVED, record->risks,
+								 &record->role))
+	{
+		if (act == FW_ACT_REPORT && fw_mode == FW_MODE_PERMISSIVE)
+			fw_count_warning();
+		return;
+	}
+
+	text = statement_text(statement);
+	report_missed(act, check, kind, &record->key, text, checks, why);
+	if (fw_mode == FW_MODE_PERMISSIVE && check == FW_NO_RULE &&
+		kind == FW_KIND_QUERY)
+		report_template(record, statement, text, checks);
+	keep_text(record, text);
+}
+
+/*
+ * Check a statement before it runs; digest is NULL if it has none.  The text
+ * is copied only if there is no rule.  *record says what to remember after
+ * PostgreSQL has accepted it.
  */
 static void
 check_statement(FwKind kind, const uint8 *digest, uint32 risks,
 				Statement *statement, Record *record)
 {
-	MemoryContext old;
-	char	   *text;
 	FwCheck		check;
-	uint32		checks;
-	bool		blocking;
-	const char *why = NULL;
 
 	record->query = NULL;
 	record->uses = NIL;
@@ -716,17 +865,7 @@ check_statement(FwKind kind, const uint8 *digest, uint32 risks,
 	if (digest == NULL)
 	{
 		log_decision("no fingerprint", kind, NULL, 0, statement);
-		text = statement_text(statement);
-		if (fw_mode == FW_MODE_LEARNING)
-			ereport(WARNING,
-					(errmsg("sql_firewall cannot learn this statement"),
-					 errdetail("It could not be fingerprinted; the server log says why."),
-					 errdetail_log("It could not be fingerprinted. Role \"%s\", database \"%s\". Statement: %s",
-								   GetUserNameFromId(GetUserId(), false),
-								   get_database_name(MyDatabaseId),
-								   fw_normalize(text))));
-		else
-			reject("statement has no fingerprint", kind, NULL, text, 0, true);
+		reject_unfingerprinted(kind, statement);
 		return;
 	}
 
@@ -739,136 +878,27 @@ check_statement(FwKind kind, const uint8 *digest, uint32 risks,
 		collect_uses(statement, &record->key);
 	if (fw_mode == FW_MODE_LEARNING)
 		record->uses = statement->uses;
+
 	check = fw_store_check(&record->key);
-	if (check == FW_ALLOWED)
-	{
-		log_decision("allowed", kind, digest, risks, statement);
-		return;
-	}
-	log_decision(check == FW_NOT_LOADED ? "rules not loaded" :
+	log_decision(check == FW_ALLOWED ? "allowed" :
+				 check == FW_NOT_LOADED ? "rules not loaded" :
 				 check == FW_IS_REFUSED ? "refused" : "no rule", kind,
 				 digest, risks, statement);
 
+	if (check == FW_ALLOWED)
+		return;
 	/* learning blocks nothing, but learns nothing of a refused statement */
 	if (check == FW_IS_REFUSED && fw_mode == FW_MODE_LEARNING)
-	{
 		record->uses = NIL;
-		return;
-	}
-
 	/* without the rules, don't claim that there is none for this statement */
-	if (check == FW_NOT_LOADED && fw_mode != FW_MODE_LEARNING)
-	{
-		text = statement_text(statement);
+	else if (check == FW_NOT_LOADED &&
+			 fw_decide(fw_mode, check, false, 0, 0) != FW_ACT_RUN)
 		fw_violation("SQL firewall rules are not loaded",
 					 psprintf("The rules in database \"%s\" are not loaded or not current. Statement: %s",
-							  fw_database, fw_normalize(text)));
-		return;
-	}
-
-	record->role = *my_role_name();
-	collect_uses(statement, &record->key);
-	checks = risks & ~(FW_RISK_ASSESSED | FW_TRAITS);
-	if (is_commented(statement))
-		checks |= FW_RISK_COMMENT;
-	/* while learning everything is new */
-	if (fw_mode != FW_MODE_LEARNING)
-		checks |= unknown_checks(&record->key, statement);
-	record->risks = checks | (risks & FW_TRAITS);
-	count_checks(NameStr(record->role), checks);
-	record->uses = statement->uses;
-	record->status = fw_mode == FW_MODE_LEARNING ? FW_LEARNED : FW_OBSERVED;
-	/* DDL would reach every database and role of the set: a person decides */
-	if (fw_mode == FW_MODE_LEARNING && fw_rule_set[0] && statement->ddl)
-		record->status = FW_PENDING;
-
-	record->missed = true;
-	blocking = fw_mode == FW_MODE_GUARD && (checks & guard_mask()) != 0;
-
-	/* when enforcing, a parent or a template may still allow it */
-	if (fw_mode == FW_MODE_ENFORCING && check == FW_NO_RULE &&
-		kind == FW_KIND_QUERY)
-	{
-		why = template_refusal(record, statement);
-		if (why == NULL)
-		{
-			log_decision("allowed by template", kind, digest, risks,
-						 statement);
-			/* noted as observed, so that a person sees what ran */
-			record->status = FW_OBSERVED;
-			old = MemoryContextSwitchTo(PortalContext ? PortalContext :
-										CurrentMemoryContext);
-			record->query = pstrdup(fw_normalize(statement_text(statement)));
-			MemoryContextSwitchTo(old);
-			return;
-		}
-	}
-
-	/* a rejection never gets further, so note it now */
-	if (fw_mode == FW_MODE_ENFORCING || blocking)
-	{
-		record->query = fw_normalize(statement_text(statement));
-		see(record, FW_PENDING);
-		record->query = NULL;
-	}
-
-	/* mostly it has been seen, and then there is nothing to report or note */
-	if (check != FW_IS_REFUSED && !blocking &&
-		(fw_mode == FW_MODE_PERMISSIVE || fw_mode == FW_MODE_GUARD) &&
-		fw_store_seen_again(&record->key, FW_OBSERVED, record->risks,
-							&record->role))
-	{
-		if (checks != 0 && fw_mode == FW_MODE_PERMISSIVE)
-			fw_count_warning();
-		return;
-	}
-
-	text = statement_text(statement);
-
-	/*
-	 * Short of enforcing and of what guard blocks, a statement without a rule
-	 * runs.  What a check finds in it is reported once: to the client in
-	 * permissive mode, to the server log in guard mode.
-	 */
-	if (check == FW_IS_REFUSED)
-		reject("statement is refused", kind, &record->key, text, checks, true);
-	else if (fw_mode == FW_MODE_ENFORCING)
-		reject(why ? psprintf("no matching rule (template: %s)", why) :
-			   "no matching rule", kind, &record->key, text, checks, true);
-	else if (blocking)
-		reject("blocked by guard", kind, &record->key, text, checks, true);
-	else if (fw_mode != FW_MODE_LEARNING &&
-			 (checks & ~fw_store_seen_checks(&record->key)) != 0)
-		reject((checks & guard_mask()) != 0 ?
-			   "no matching rule, guard would block" : "no matching rule",
-			   kind, &record->key, text, checks,
-			   fw_mode == FW_MODE_PERMISSIVE);
-	else if (checks != 0 && fw_mode == FW_MODE_PERMISSIVE)
-		fw_count_warning();
-
-	/* the log-only form of templates: what enforcing would let through */
-	if (fw_mode == FW_MODE_PERMISSIVE && check == FW_NO_RULE &&
-		kind == FW_KIND_QUERY)
-	{
-		const char *reason = template_refusal(record, statement);
-
-		/* no table is enabled at first, and what would fit is wanted then */
-		if (reason == NULL || strcmp(reason, "table not enabled") == 0)
-		{
-			reason = reason == NULL ? "a template would allow it" :
-				"a template would allow it, if its tables were enabled";
-			note_recent(reason, kind, &record->key, text, checks, false);
-			ereport(LOG,
-					(errmsg("sql_firewall: %s: %s", reason, fw_normalize(text)),
-					 errhidestmt(true)));
-		}
-	}
-
-	/* this has to outlive the statement's own transaction, for VACUUM */
-	old = MemoryContextSwitchTo(PortalContext ? PortalContext :
-								CurrentMemoryContext);
-	record->query = pstrdup(fw_normalize(text));
-	MemoryContextSwitchTo(old);
+							  fw_database,
+							  fw_normalize(statement_text(statement))));
+	else
+		check_missed(check, kind, digest, risks, statement, record);
 }
 
 /*
