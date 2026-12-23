@@ -19,6 +19,7 @@
 #include "nodes/parsenodes.h"
 #include "nodes/primnodes.h"
 #include "optimizer/optimizer.h"
+#include "utils/lsyscache.h"
 
 #include "sql_firewall.h"
 
@@ -30,9 +31,30 @@ static const struct
 
 {
 	{FW_RISK_NO_WHERE, "no_where"},
-	{FW_RISK_CONSTANT_CONDITION, "constant_condition"},
+	{FW_RISK_CONSTANT_OR, "constant_or"},
+	{FW_RISK_CONSTANT_AND, "constant_and"},
 	{FW_RISK_UNION, "union"},
-	{FW_RISK_SENSITIVE_FUNCTION, "sensitive_function"},
+	{FW_RISK_LISTED_FUNCTION, "listed_function"},
+};
+
+/*
+ * Functions that delay, run SQL given as text, or reach outside the database's
+ * tables.  Matched by name in any schema.  This list only flags; unlike
+ * sql_firewall.sensitive_functions it has no part in the digest.
+ */
+static const char *const listed_functions[] =
+{
+	"pg_sleep", "pg_sleep_for", "pg_sleep_until",
+	"query_to_xml", "query_to_xmlschema", "query_to_xml_and_xmlschema",
+	"cursor_to_xml", "cursor_to_xmlschema", "table_to_xml",
+	"table_to_xml_and_xmlschema", "schema_to_xml",
+	"schema_to_xml_and_xmlschema", "database_to_xml",
+	"database_to_xml_and_xmlschema", "ts_stat", "ts_rewrite",
+	"dblink", "dblink_connect", "dblink_exec", "dblink_open",
+	"dblink_send_query",
+	"pg_read_file", "pg_read_binary_file", "pg_ls_dir", "pg_stat_file",
+	"lo_import", "lo_export",
+	"pg_cancel_backend", "pg_terminate_backend", "pg_reload_conf",
 };
 
 typedef struct Target
@@ -179,6 +201,43 @@ assess_query(const Query *query, bool recursive_cte, uint32 *risks)
 }
 
 static bool
+is_listed(Oid funcid, void *context)
+{
+	char	   *name = get_func_name(funcid);
+
+	if (name)
+		for (int i = 0; i < lengthof(listed_functions); i++)
+			if (strcmp(name, listed_functions[i]) == 0)
+				return true;
+	return false;
+}
+
+/*
+ * Flag operands of AND and OR that are the same for every row and execution.
+ * A literal boolean that changes nothing, such as OR FALSE, is let through: its
+ * value is part of the digest.  Other constants' values are not.
+ */
+static void
+assess_bool(const BoolExpr *expr, uint32 *risks)
+{
+	bool		is_or = expr->boolop == OR_EXPR;
+	ListCell   *lc;
+
+	foreach(lc, expr->args)
+	{
+		Node	   *operand = lfirst(lc);
+
+		if (varying_walker(operand, NULL) ||
+			contain_mutable_functions(operand))
+			continue;
+		if (IsA(operand, Const) && !((Const *) operand)->constisnull &&
+			DatumGetBool(((Const *) operand)->constvalue) != is_or)
+			continue;
+		*risks |= is_or ? FW_RISK_CONSTANT_OR : FW_RISK_CONSTANT_AND;
+	}
+}
+
+static bool
 assess_walker(Node *node, uint32 *risks)
 {
 	if (node == NULL)
@@ -191,20 +250,12 @@ assess_walker(Node *node, uint32 *risks)
 	/* row-level security's conditions on new rows */
 	if (IsA(node, WithCheckOption))
 		return false;
-	if (IsA(node, BoolExpr) && ((BoolExpr *) node)->boolop == OR_EXPR)
-	{
-		ListCell   *lc;
-
-		/* "OR 1 = 1", but not "OR owner = current_user" */
-		foreach(lc, ((BoolExpr *) node)->args)
-		{
-			Node	   *operand = lfirst(lc);
-
-			if (!varying_walker(operand, NULL) &&
-				!contain_mutable_functions(operand))
-				*risks |= FW_RISK_CONSTANT_CONDITION;
-		}
-	}
+	/* "OR 1 = 1", but not "OR owner = current_user" */
+	if (IsA(node, BoolExpr) && ((BoolExpr *) node)->boolop != NOT_EXPR)
+		assess_bool((BoolExpr *) node, risks);
+	/* also the functions behind operators and casts */
+	if (check_functions_in_node(node, is_listed, NULL))
+		*risks |= FW_RISK_LISTED_FUNCTION;
 	if (IsA(node, OpExpr))
 	{
 		const OpExpr *op = (const OpExpr *) node;
@@ -213,12 +264,12 @@ assess_walker(Node *node, uint32 *risks)
 		if (op->opresulttype == BOOLOID && list_length(op->args) == 2 &&
 			IsA(linitial(op->args), Var) &&
 			equal(linitial(op->args), lsecond(op->args)))
-			*risks |= FW_RISK_CONSTANT_CONDITION;
+			*risks |= FW_RISK_CONSTANT_OR;
 	}
 	return expression_tree_walker(node, assess_walker, risks);
 }
 
-/* The flags of a rewritten query, apart from FW_RISK_SENSITIVE_FUNCTION. */
+/* The flags of a rewritten query. */
 uint32
 fw_assess_query(const Query *query)
 {

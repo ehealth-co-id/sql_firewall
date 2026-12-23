@@ -39,9 +39,10 @@ typedef enum FwMode
 /* Flags of statements that deserve a second look */
 #define FW_RISK_ASSESSED			0x01
 #define FW_RISK_NO_WHERE			0x02
-#define FW_RISK_CONSTANT_CONDITION	0x04
+#define FW_RISK_CONSTANT_OR			0x04
 #define FW_RISK_UNION				0x08
-#define FW_RISK_SENSITIVE_FUNCTION	0x10
+#define FW_RISK_LISTED_FUNCTION		0x10
+#define FW_RISK_CONSTANT_AND		0x20
 
 typedef enum FwKind
 {

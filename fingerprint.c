@@ -1859,8 +1859,6 @@ fw_fingerprint_query(const Query *query, uint8 *digest, uint32 *risks)
 	{
 		digest_of(c.out->data, c.out->len, digest);
 		*risks = fw_assess_query(query);
-		if (c.sensitive)
-			*risks |= FW_RISK_SENSITIVE_FUNCTION;
 	}
 	scratch_end(scratch, old);
 	return !c.unsupported;

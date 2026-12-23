@@ -627,8 +627,8 @@ flagged no_where 'DELETE FROM risky USING public_data p WHERE p.id = 1'
 flagged no_where 'WITH d AS (DELETE FROM risky RETURNING id) SELECT * FROM d'
 flagged '' 'DELETE FROM risky WHERE id = 1'
 flagged '' 'DELETE FROM risky WHERE EXISTS (SELECT 1 FROM public_data p WHERE p.id = risky.id)'
-flagged constant_condition 'SELECT v FROM risky WHERE id = 1 OR 1 = 1'
-flagged constant_condition 'SELECT v FROM risky WHERE id = id'
+flagged constant_or 'SELECT v FROM risky WHERE id = 1 OR 1 = 1'
+flagged constant_or 'SELECT v FROM risky WHERE id = id'
 flagged '' 'SELECT v FROM risky WHERE id = 1 OR v = current_user'
 flagged union 'SELECT v FROM risky UNION SELECT v FROM public_data'
 flagged union 'SELECT * FROM (SELECT v FROM risky UNION SELECT v FROM public_data) s'
@@ -638,13 +638,24 @@ flagged '' 'SELECT v FROM always'
 flagged '' 'SELECT v FROM over_views'
 flagged union 'SELECT v FROM always UNION SELECT v FROM over_views'
 flagged '' 'SELECT id FROM guarded'
-flagged sensitive_function "SELECT current_setting('work_mem')"
+flagged '' "SELECT current_setting('work_mem')"
+flagged listed_function 'SELECT pg_sleep(0)'
+flagged listed_function 'SELECT v FROM risky WHERE id = 1 AND pg_sleep(0) IS NULL'
+flagged listed_function "SELECT query_to_xml('SELECT 1', true, true, '')"
+flagged constant_and 'SELECT v FROM risky WHERE id = 1 AND 1 = 1'
+flagged constant_and 'SELECT v FROM risky WHERE id = 1 AND 1 = 0'
+flagged constant_and "SELECT v FROM risky WHERE id = 1 AND substr('ab', 1, 1) = 'a'"
+flagged constant_or 'SELECT v FROM risky WHERE id = 1 OR 1 = 0'
+flagged '' 'SELECT v FROM risky WHERE id = 1 OR false'
+flagged '' 'SELECT v FROM risky WHERE id = 1 AND true'
+flagged '' 'SELECT v FROM risky WHERE 1 = 1'
+flagged '' 'SELECT v FROM risky WHERE id = 1 AND v = current_user'
 flagged no_where 'EXPLAIN DELETE FROM risky'
 # A generic plan carries the flags of the statement it was made from.
 lines=$(wc -l </tmp/server.log)
 PGOPTIONS='-c sql_firewall.firewall=learning -c sql_firewall.log_decisions=on -c plan_cache_mode=force_generic_plan' \
 	sql -c 'PREPARE g(int) AS SELECT id FROM risky WHERE id = $1 OR 1 = 1' -c 'EXECUTE g(1)' -c 'EXECUTE g(2)' >/dev/null
-equals 'risk: cached plan' "$(tail -n +$((lines + 1)) /tmp/server.log | grep -c 'DETAIL:  Risks: constant_condition' | grep -c '^[2-9]')" 1
+equals 'risk: cached plan' "$(tail -n +$((lines + 1)) /tmp/server.log | grep -c 'DETAIL:  Risks: constant_or' | grep -c '^[2-9]')" 1
 mode enforcing
 lines=$(wc -l </tmp/server.log)
 blocked 'risk: rejected' -c 'UPDATE risky SET id = 0'
