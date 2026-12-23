@@ -206,6 +206,7 @@ new_entry(const FwKey *key, FwStatus status, const char *query, int len,
 	entry->seen = false;
 	pg_atomic_init_u64(&entry->calls, 0);
 	entry->checks = 0;
+	memset(&entry->split, 0, sizeof(entry->split));
 	fw->count[status]++;
 	if (status == FW_LEARNED)
 		fw->unsaved++;
@@ -277,13 +278,14 @@ fw_store_check(const FwKey *key)
  */
 bool
 fw_store_find(const FwKey *key, char **query, int *encoding, uint32 *checks,
-			  char *uses)
+			  char *uses, FwSplit *split)
 {
 	FwEntry    *entry;
 	FwSeen	   *seen = NULL;
 
 	*checks = 0;
 	memset(uses, 0, FW_USES_LEN);
+	memset(split, 0, sizeof(*split));
 
 	LWLockAcquire(fw->lock, LW_SHARED);
 	entry = hash_search(fw_rules, key, HASH_FIND, NULL);
@@ -292,12 +294,14 @@ fw_store_find(const FwKey *key, char **query, int *encoding, uint32 *checks,
 		*query = pstrdup(entry->query);
 		*encoding = entry->encoding;
 		*checks = entry->checks;
+		*split = entry->split;
 	}
 	else if ((seen = hash_search(fw_seen, key, HASH_FIND, NULL)))
 	{
 		*query = pstrdup(seen->data);
 		*encoding = seen->encoding;
 		*checks = seen->checks;
+		*split = seen->split;
 		memcpy(uses, FW_SEEN_USES(seen), FW_USES_LEN);
 	}
 	LWLockRelease(fw->lock);
@@ -328,7 +332,7 @@ fw_store_has_room(const FwKey *key)
  */
 bool
 fw_store_learn(const FwKey *key, const char *query, int encoding,
-			   uint32 checks)
+			   uint32 checks, const FwSplit *split)
 {
 	FwEntry    *entry;
 	bool		room = true;
@@ -341,11 +345,16 @@ fw_store_learn(const FwKey *key, const char *query, int encoding,
 	{
 		set_status(entry, FW_LEARNED);
 		entry->checks |= checks;
+		entry->split = *split;
 	}
 	else if (is_full())
 		room = false;
 	else
-		new_entry(key, FW_LEARNED, query, strlen(query), encoding)->checks = checks;
+	{
+		entry = new_entry(key, FW_LEARNED, query, strlen(query), encoding);
+		entry->checks = checks;
+		entry->split = *split;
+	}
 	LWLockRelease(fw->lock);
 
 	return room;
@@ -424,7 +433,7 @@ fw_store_seen_again(const FwKey *key, FwStatus status, uint32 checks,
 bool
 fw_store_see(const FwKey *key, FwStatus status, const char *query,
 			 int encoding, uint32 checks, const char *uses, int uses_len,
-			 const NameData *role)
+			 const NameData *role, const FwSplit *split)
 {
 	int32		day = (int32) (GetCurrentTimestamp() / USECS_PER_DAY);
 	FwSeen	   *seen;
@@ -465,6 +474,7 @@ fw_store_see(const FwKey *key, FwStatus status, const char *query,
 			seen->day = day;
 			seen->nroles = 0;
 			seen->checks = 0;
+			seen->split = *split;
 			pg_atomic_init_u64(&seen->calls, 0);
 			seen->encoding = encoding;
 			memcpy(seen->data, query, len);
@@ -625,6 +635,7 @@ fw_store_unsaved(FwRule *rules, int limit)
 		rules[n].key = entry->key;
 		rules[n].encoding = entry->encoding;
 		rules[n].checks = entry->checks;
+		rules[n].split = entry->split;
 		rules[n].query = pstrdup(entry->query);
 		rules[n].query_len = strlen(entry->query);
 		if (++n == limit)

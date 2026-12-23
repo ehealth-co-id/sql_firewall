@@ -214,6 +214,7 @@ load(void)
 		rule->encoding = DatumGetInt32(column(i, 5));
 		rule->refused = DatumGetBool(column(i, 7));
 		rule->checks = 0;
+		memset(&rule->split, 0, sizeof(rule->split));
 		if (VARSIZE_ANY_EXHDR(digest) != FW_DIGEST_LEN ||
 			!PG_VALID_BE_ENCODING(rule->encoding))
 			continue;
@@ -332,8 +333,8 @@ fw_loader_main(Datum arg)
 static bool
 save_batch(void)
 {
-	Oid			types[10] = {NAMEOID, NAMEOID, INT4OID, BYTEAOID, INT4OID,
-	INT4OID, INT4OID, BYTEAOID, TEXTOID, TEXTOID};
+	Oid			types[12] = {NAMEOID, NAMEOID, INT4OID, BYTEAOID, INT4OID,
+	INT4OID, INT4OID, BYTEAOID, TEXTOID, TEXTOID, BYTEAOID, BYTEAARRAYOID};
 	FwRule	   *rules;
 	MemoryContext old = CurrentMemoryContext;
 	int			count = 0;
@@ -355,8 +356,8 @@ save_batch(void)
 		bytea	   *query = palloc(VARHDRSZ + rule->query_len);
 		char	   *checks = fw_risk_list(rule->checks);
 		char	   *traits = fw_trait_list(rule->checks);
-		Datum		values[10];
-		char		nulls[11] = "          ";
+		Datum		values[12];
+		char		nulls[13] = "            ";
 
 		SET_VARSIZE(digest, VARHDRSZ + FW_DIGEST_LEN);
 		memcpy(VARDATA(digest), rule->key.digest, FW_DIGEST_LEN);
@@ -378,23 +379,31 @@ save_batch(void)
 			values[9] = CStringGetTextDatum(traits);
 		else
 			nulls[9] = 'n';
+		if (rule->split.split)
+			values[10] = fw_split_base(&rule->split);
+		else
+			nulls[10] = 'n';
+		values[11] = fw_split_filters(&rule->split);
 		/* what was only observed or rejected is learned; refused stays */
 		if (SPI_execute_with_args("INSERT INTO sql_firewall.statements AS s "
 								  "(dbname, rolename, kind, digest, "
 								  "fingerprint_version, pg_version, encoding, "
-								  "query, status, approved_at, checks, traits) "
+								  "query, status, approved_at, checks, traits, "
+								  "base, filters) "
 								  "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, "
 								  "'approved', now(), "
 								  "coalesce(string_to_array($9, ', '), '{}'), "
-								  "coalesce(string_to_array($10, ', '), '{}')) "
+								  "coalesce(string_to_array($10, ', '), '{}'), "
+								  "$11, $12) "
 								  "ON CONFLICT (dbname, rolename, kind, digest, "
 								  "fingerprint_version, pg_version) DO UPDATE "
 								  "SET status = 'approved', approved_at = now(), "
 								  "traits = excluded.traits, "
+								  "base = excluded.base, filters = excluded.filters, "
 								  "checks = ARRAY(SELECT DISTINCT c FROM "
 								  "unnest(s.checks || excluded.checks) c ORDER BY c) "
 								  "WHERE s.status IN ('observed', 'pending')",
-								  10, types, values, nulls, false, 0) != SPI_OK_INSERT)
+								  12, types, values, nulls, false, 0) != SPI_OK_INSERT)
 			elog(ERROR, "sql_firewall could not save a learned rule");
 	}
 	/* the copies live in the transaction's memory: note them before it ends */
@@ -466,6 +475,34 @@ names(const NameData *values, int count)
 										   false, TYPALIGN_CHAR));
 }
 
+static Datum
+digest_bytea(const uint8 *digest)
+{
+	bytea	   *result = palloc(VARHDRSZ + FW_DIGEST_LEN);
+
+	SET_VARSIZE(result, VARHDRSZ + FW_DIGEST_LEN);
+	memcpy(VARDATA(result), digest, FW_DIGEST_LEN);
+	return PointerGetDatum(result);
+}
+
+/* The base of a split statement; the caller checks split->split. */
+Datum
+fw_split_base(const FwSplit *split)
+{
+	return digest_bytea(split->base);
+}
+
+Datum
+fw_split_filters(const FwSplit *split)
+{
+	Datum		datums[FW_MAX_FILTERS];
+
+	for (int i = 0; i < split->nfilters; i++)
+		datums[i] = digest_bytea(split->filters[i]);
+	return PointerGetDatum(construct_array(datums, split->nfilters, BYTEAOID,
+										   -1, false, TYPALIGN_INT));
+}
+
 /*
  * "action name" strings ended by an empty one, as a text array.  A last string
  * of "..." says that more did not fit.
@@ -497,9 +534,9 @@ fw_uses_array(const char *uses, bool *complete)
 static int
 save_seen(void)
 {
-	Oid			types[14] = {NAMEOID, NAMEOID, INT4OID, BYTEAOID, INT4OID,
+	Oid			types[16] = {NAMEOID, NAMEOID, INT4OID, BYTEAOID, INT4OID,
 		INT4OID, INT4OID, BYTEAOID, TEXTOID, TEXTOID, TEXTARRAYOID, NAMEARRAYOID,
-	BOOLOID, TEXTOID};
+	BOOLOID, TEXTOID, BYTEAOID, BYTEAARRAYOID};
 	FwSeen	  **copies = NULL;
 	MemoryContext old = CurrentMemoryContext;
 	int			count = 0;
@@ -522,8 +559,8 @@ save_seen(void)
 		bytea	   *query = palloc(VARHDRSZ + len);
 		char	   *checks = fw_risk_list(seen->checks);
 		char	   *traits = fw_trait_list(seen->checks);
-		Datum		values[14];
-		char		nulls[15] = "              ";
+		Datum		values[16];
+		char		nulls[17] = "                ";
 		bool		complete;
 
 		SET_VARSIZE(digest, VARHDRSZ + FW_DIGEST_LEN);
@@ -551,14 +588,20 @@ save_seen(void)
 			values[13] = CStringGetTextDatum(traits);
 		else
 			nulls[13] = 'n';
+		if (seen->split.split)
+			values[14] = fw_split_base(&seen->split);
+		else
+			nulls[14] = 'n';
+		values[15] = fw_split_filters(&seen->split);
 		if (SPI_execute_with_args("INSERT INTO sql_firewall.statements AS s "
 								  "(dbname, rolename, kind, digest, "
 								  "fingerprint_version, pg_version, encoding, "
-								  "query, status, checks, uses, roles, uses_complete, traits) "
+								  "query, status, checks, uses, roles, uses_complete, traits, "
+								  "base, filters) "
 								  "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, "
 								  "coalesce(string_to_array($10, ', '), '{}'), "
 								  "$11, $12, $13, "
-								  "coalesce(string_to_array($14, ', '), '{}')) "
+								  "coalesce(string_to_array($14, ', '), '{}'), $15, $16) "
 								  "ON CONFLICT (dbname, rolename, kind, digest, "
 								  "fingerprint_version, pg_version) DO UPDATE SET "
 								  "status = CASE WHEN excluded.status = 'pending' "
@@ -578,7 +621,7 @@ save_seen(void)
 								  "OR NOT excluded.checks <@ s.checks "
 								  "OR (cardinality(s.roles) < 3 AND NOT excluded.roles <@ s.roles) "
 								  "OR s.uses <> excluded.uses)",
-								  14, types, values, nulls, false, 0) != SPI_OK_INSERT)
+								  16, types, values, nulls, false, 0) != SPI_OK_INSERT)
 			elog(ERROR, "sql_firewall could not save a statement");
 	}
 	/* the copies live in the transaction's memory: note them before it ends */

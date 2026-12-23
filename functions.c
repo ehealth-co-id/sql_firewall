@@ -256,10 +256,12 @@ sql_firewall_approve(PG_FUNCTION_ARGS)
 
 	for (key.kind = FW_KIND_QUERY; key.kind <= FW_KIND_UTILITY; key.kind++)
 	{
-		Oid			types[12] = {NAMEOID, NAMEOID, INT4OID, BYTEAOID, INT4OID,
-		INT4OID, INT4OID, BYTEAOID, TEXTOID, TEXTARRAYOID, BOOLOID, TEXTOID};
-		Datum		values[12];
-		char		nulls[13] = "            ";
+		Oid			types[14] = {NAMEOID, NAMEOID, INT4OID, BYTEAOID, INT4OID,
+		INT4OID, INT4OID, BYTEAOID, TEXTOID, TEXTARRAYOID, BOOLOID, TEXTOID,
+		BYTEAOID, BYTEAARRAYOID};
+		Datum		values[14];
+		char		nulls[15] = "              ";
+		FwSplit		split;
 		char	   *query;
 		int			encoding;
 		uint32		checks;
@@ -275,7 +277,7 @@ sql_firewall_approve(PG_FUNCTION_ARGS)
 		values[5] = Int32GetDatum(PG_VERSION_NUM / 10000);
 
 		/* one seen before a restart is only in the table */
-		here = fw_store_find(&key, &query, &encoding, &checks, uses);
+		here = fw_store_find(&key, &query, &encoding, &checks, uses, &split);
 		there = run("SELECT FROM sql_firewall.statements "
 					"WHERE dbname = $1 AND rolename = $2 AND kind = $3 "
 					"AND digest = $4 AND fingerprint_version = $5 "
@@ -307,21 +309,27 @@ sql_firewall_approve(PG_FUNCTION_ARGS)
 				values[11] = CStringGetTextDatum(traits);
 			else
 				nulls[11] = 'n';
+			if (split.split)
+				values[12] = fw_split_base(&split);
+			else
+				nulls[12] = 'n';
+			values[13] = fw_split_filters(&split);
 			if (run_with_nulls("INSERT INTO sql_firewall.statements AS s "
 							   "(dbname, rolename, kind, digest, "
 							   "fingerprint_version, pg_version, encoding, "
 							   "query, status, checks, uses, approved_by, approved_at, "
-							   "uses_complete, traits) "
+							   "uses_complete, traits, base, filters) "
 							   "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'approved', "
 							   "coalesce(pg_catalog.string_to_array($9, ', '), '{}'), "
 							   "$10, current_user, pg_catalog.now(), $11, "
-							   "coalesce(pg_catalog.string_to_array($12, ', '), '{}')) "
+							   "coalesce(pg_catalog.string_to_array($12, ', '), '{}'), "
+							   "$13, $14) "
 							   "ON CONFLICT (dbname, rolename, kind, digest, "
 							   "fingerprint_version, pg_version) DO UPDATE SET "
 							   "status = 'approved', approved_by = current_user, "
 							   "approved_at = pg_catalog.now() "
 							   "WHERE s.status <> 'approved'",
-							   12, types, values, nulls) > 0)
+							   14, types, values, nulls) > 0)
 				approved = true;
 		}
 		else if (run("UPDATE sql_firewall.statements SET status = 'approved', "

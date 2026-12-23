@@ -31,6 +31,7 @@
 #include "fmgr.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
+#include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/parsenodes.h"
 #include "nodes/primnodes.h"
@@ -79,7 +80,8 @@ typedef enum FwTag
 	 * leading tag says which layout follows.
 	 */
 	FW_QUERY_MERGE, FW_VAR_RETURNING, FW_WINDOWFUNC_EXT, FW_ONCONFLICT_LOCK, FW_XML_INDENT, FW_TABLEFUNC_EXT, FW_WINDOWCLAUSE_RUN,
-	FW_JSONCONSTRUCTOR_FORMAT
+	FW_JSONCONSTRUCTOR_FORMAT,
+	FW_BASE						/* a statement without its outermost WHERE */
 } FwTag;
 
 typedef struct Walker
@@ -1835,9 +1837,70 @@ scratch_end(MemoryContext scratch, MemoryContext old)
  * Fingerprint a query.  Returns false if it holds something the walker does not
  * understand.  The caller decides what that means.
  */
+/* The operands of an AND, however the ANDs nest. */
+static List *
+and_operands(Node *node, List *operands)
+{
+	if (node == NULL)
+		return operands;
+	if (IsA(node, BoolExpr) && ((BoolExpr *) node)->boolop == AND_EXPR)
+	{
+		ListCell   *lc;
+
+		foreach(lc, ((BoolExpr *) node)->args)
+			operands = and_operands(lfirst(lc), operands);
+		return operands;
+	}
+	return lappend(operands, node);
+}
+
+static int
+compare_digests(const void *a, const void *b)
+{
+	return memcmp(a, b, FW_DIGEST_LEN);
+}
+
+/* Fill in *split, if the statement is one that is taken apart. */
+static void
+split_query(Walker *c, const Query *query, FwSplit *split)
+{
+	Query		base = *query;
+	List	   *operands;
+	ListCell   *lc;
+
+	if ((query->commandType != CMD_SELECT &&
+		 query->commandType != CMD_UPDATE &&
+		 query->commandType != CMD_DELETE) ||
+		query->setOperations != NULL || query->jointree == NULL)
+		return;
+	operands = and_operands(query->jointree->quals, NIL);
+	if (list_length(operands) > FW_MAX_FILTERS)
+		return;
+
+	/* what a filter refers to is found in the statement */
+	c->queries = list_make1((void *) query);
+	foreach(lc, operands)
+	{
+		StringInfo	filter = encode_apart(c, lfirst(lc));
+
+		digest_of(filter->data, filter->len,
+				  split->filters[split->nfilters++]);
+	}
+	c->queries = NIL;
+	qsort(split->filters, split->nfilters, FW_DIGEST_LEN, compare_digests);
+
+	/* tagged, so that no base is the digest of a whole statement */
+	base.jointree = makeFromExpr(query->jointree->fromlist, NULL);
+	resetStringInfo(c->out);
+	put_tag(c, FW_BASE);
+	put_node(c, &base);
+	digest_of(c->out->data, c->out->len, split->base);
+	split->split = !c->unsupported;
+}
+
 bool
 fw_fingerprint_query(const Query *query, uint8 *digest, uint32 *risks,
-					 List **functions)
+					 List **functions, FwSplit *split)
 {
 	Walker		c = {0};
 	MemoryContext old;
@@ -1857,6 +1920,10 @@ fw_fingerprint_query(const Query *query, uint8 *digest, uint32 *risks,
 
 	if (!c.unsupported)
 		digest_of(c.out->data, c.out->len, digest);
+	/* a sensitive call is matched with its constants, and only as a whole */
+	memset(split, 0, sizeof(*split));
+	if (!c.unsupported && !c.sensitive)
+		split_query(&c, query, split);
 	scratch_end(scratch, old);
 
 	/* after the scratch memory is gone: the list outlives this call */
@@ -1908,12 +1975,13 @@ static bool
 put_inner_query(Walker *c, const Node *inner, bool *unsupported)
 {
 	uint8		digest[FW_DIGEST_LEN];
+	FwSplit		split;			/* a utility statement is not split */
 
 	if (!inner || !IsA(inner, Query) ||
 		((const Query *) inner)->commandType == CMD_UTILITY)
 		return false;
 	if (!fw_fingerprint_query((const Query *) inner, digest, &c->risks,
-							  NULL))
+							  NULL, &split))
 		*unsupported = true;
 	else
 		appendBinaryStringInfo(c->out, (const char *) digest, FW_DIGEST_LEN);

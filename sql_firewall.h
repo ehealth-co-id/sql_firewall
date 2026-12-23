@@ -38,6 +38,21 @@
 /* block if the rules were last known to be current longer ago than this (ms) */
 #define FW_MAX_STALE	10000
 
+/*
+ * A SELECT, UPDATE or DELETE taken apart, to form templates from later: the
+ * statement without its outermost WHERE, and each operand of that WHERE's AND.
+ * One with more operands than this is not split.
+ */
+#define FW_MAX_FILTERS	16
+
+typedef struct FwSplit
+{
+	bool		split;
+	uint8		nfilters;
+	uint8		base[FW_DIGEST_LEN];
+	uint8		filters[FW_MAX_FILTERS][FW_DIGEST_LEN];	/* sorted */
+} FwSplit;
+
 typedef enum FwMode
 {
 	FW_MODE_DISABLED,
@@ -107,6 +122,7 @@ typedef struct FwEntry
 	bool		seen;			/* used by fw_store_load() */
 	pg_atomic_uint64 calls;
 	uint32		checks;			/* FW_RISK_*, of a learned rule */
+	FwSplit		split;			/* of a learned rule */
 	int			encoding;		/* encoding of query[] */
 	char		query[FLEXIBLE_ARRAY_MEMBER];	/* for display only */
 } FwEntry;
@@ -126,6 +142,7 @@ typedef struct FwSeen
 	int			nroles;
 	NameData	roles[FW_MAX_ROLES];	/* who ran it */
 	pg_atomic_uint64 calls;
+	FwSplit		split;
 	int			encoding;		/* encoding of the text */
 	char		data[FLEXIBLE_ARRAY_MEMBER];
 } FwSeen;
@@ -146,6 +163,7 @@ typedef struct FwRule
 	FwKey		key;
 	bool		refused;
 	uint32		checks;			/* only of one to be saved */
+	FwSplit		split;			/* the same */
 	int			encoding;
 	const char *query;
 	int			query_len;
@@ -208,13 +226,14 @@ extern void fw_store_shmem_startup(void);
 extern void fw_require_loaded(void);
 extern FwCheck fw_store_check(const FwKey *key);
 extern bool fw_store_find(const FwKey *key, char **query, int *encoding,
-						  uint32 *checks, char *uses);
+						  uint32 *checks, char *uses, FwSplit *split);
 extern bool fw_store_has_room(const FwKey *key);
 extern bool fw_store_learn(const FwKey *key, const char *query, int encoding,
-						   uint32 checks);
+						   uint32 checks, const FwSplit *split);
 extern bool fw_store_see(const FwKey *key, FwStatus status, const char *query,
 						 int encoding, uint32 checks, const char *uses,
-						 int uses_len, const NameData *role);
+						 int uses_len, const NameData *role,
+						 const FwSplit *split);
 extern uint32 fw_store_seen_checks(const FwKey *key);
 extern void fw_store_objects_known(const FwObjectKey *keys, int count,
 								   bool *known);
@@ -256,6 +275,8 @@ extern void fw_reset_counts(void);
 /* worker.c */
 extern void fw_workers_init(void);
 extern Datum fw_uses_array(const char *uses, bool *complete);
+extern Datum fw_split_base(const FwSplit *split);
+extern Datum fw_split_filters(const FwSplit *split);
 
 /* sql_firewall.c */
 extern void fw_violation(const char *message, const char *detail_log);
@@ -271,7 +292,8 @@ extern void fw_put_tokens(StringInfo out, const char *query);
 
 /* fingerprint.c */
 extern bool fw_fingerprint_query(const Query *query, uint8 *digest,
-								 uint32 *risks, List **functions);
+								 uint32 *risks, List **functions,
+								 FwSplit *split);
 extern bool fw_fingerprint_utility(const Node *stmt, const char *statement,
 								   uint8 *digest, uint32 *risks);
 extern void fw_sha256(const char *data, int len, uint8 *digest);
@@ -283,9 +305,10 @@ extern char *fw_uses_text(const List *uses);
 
 /* plancarry.c */
 extern void fw_plan_attach(PlannedStmt *pstmt, const uint8 *digest,
-						   uint32 risks, const List *functions);
+						   uint32 risks, const List *functions,
+						   const FwSplit *split);
 extern bool fw_plan_fetch(const PlannedStmt *pstmt, uint8 *digest,
-						  uint32 *risks, List **functions);
+						  uint32 *risks, List **functions, FwSplit *split);
 
 /* risk.c */
 extern uint32 fw_assess_query(const Query *query, List **functions);

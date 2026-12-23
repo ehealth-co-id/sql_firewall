@@ -171,7 +171,7 @@ equals 'sequence never advanced' "$(sql -c 'SELECT is_called FROM args')" f
 equals 'error counter counts' "$(sql -c 'SELECT sql_error > 5, sql_warning FROM sql_firewall.sql_firewall_stat')" 't|1'
 equals 'kind is text' "$(sql -c "SELECT string_agg(DISTINCT kind, ',' ORDER BY kind) FROM sql_firewall.sql_firewall_statements")" 'query,utility'
 PGOPTIONS='-c sql_firewall.log_decisions=on -c sql_firewall.firewall=permissive' sql -c 'SELECT v FROM public_data WHERE id = 5' >/dev/null
-if grep -Eq 'sql_firewall decision: (allowed|no rule), query, digest [0-9a-f]{64}: SELECT v FROM public_data WHERE id = \?' /tmp/server.log
+if grep -Eq 'sql_firewall decision: (allowed|no rule), query, digest [0-9a-f]{64}[^:]*: SELECT v FROM public_data WHERE id = \?' /tmp/server.log
 then ok 'decisions are logged on request'; else not_ok 'decisions are logged on request' 'no line'; fi
 equals 'constants are hidden' \
 	"$(sql -c "SELECT query FROM sql_firewall.sql_firewall_statements WHERE status = 'approved' AND query LIKE 'SELECT v FROM public_data WHERE%'")" \
@@ -823,6 +823,20 @@ equals 'ddl: a rule set waits for a person' "$(row "concat_ws(' ', status, dbnam
 ddl2='CREATE TEMP TABLE d2 (id int)'
 sql -U app -c "$ddl2" >/dev/null
 equals 'ddl: a role of its own learns it' "$(row status "$ddl2")" approved
+# A statement's parts are kept, to form templates from.
+mode permissive
+sql -U app -c "SELECT v, id, v FROM calm WHERE v = 'a'" -c "SELECT v, id, v FROM calm WHERE id > 1 AND v = 'b'" \
+	-c 'SELECT v, id, v FROM calm' -c 'DELETE FROM calm WHERE v IS NOT NULL' -c 'DELETE FROM calm' >/dev/null
+settle
+parts="FROM sql_firewall.statements a, sql_firewall.statements b
+	WHERE convert_from(a.query, 'UTF8') = 'SELECT v, id, v FROM calm WHERE v = ?'
+	AND convert_from(b.query, 'UTF8') = 'SELECT v, id, v FROM calm WHERE id > ? AND v = ?'"
+equals 'split: the same base' "$(off -c "SELECT a.base = b.base AND a.digest <> b.digest $parts")" t
+equals 'split: shared filter' "$(off -c "SELECT cardinality(a.filters), cardinality(b.filters), a.filters <@ b.filters $parts")" '1|2|t'
+equals 'split: no WHERE, the same base' "$(off -c "SELECT c.base = a.base, cardinality(c.filters) FROM sql_firewall.statements a, sql_firewall.statements c
+	WHERE convert_from(a.query, 'UTF8') = 'SELECT v, id, v FROM calm WHERE v = ?'
+	AND convert_from(c.query, 'UTF8') = 'SELECT v, id, v FROM calm'")" 't|0'
+equals 'split: a base is no whole statement' "$(off -c "SELECT count(*) FROM sql_firewall.statements WHERE base IN (SELECT digest FROM sql_firewall.statements)")" 0
 # What keeps a statement from being listed for approval is noted with it.
 mode permissive
 sql -U app -c 'SELECT v FROM calm FOR UPDATE' -c 'SELECT random() FROM calm' \

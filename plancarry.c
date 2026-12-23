@@ -26,11 +26,43 @@
 #define FW_CARRIER_ID	(-0x4657)
 #define FW_RISK_CARRIER_ID	(-0x4658)
 #define FW_FUNCTION_CARRIER_ID	(-0x4659)
+#define FW_SPLIT_CARRIER_ID	(-0x465A)	/* the base, then the filters */
+
+/* digest number i of a split: the base is the first */
+static const uint8 *
+split_digest(const FwSplit *split, int i)
+{
+	return i == 0 ? split->base : split->filters[i - 1];
+}
+
+/* Put 4 bytes of digest number i of a split, at offset 4 * word. */
+static void
+set_split_word(FwSplit *split, int i, int word, uint32 value)
+{
+	if (i > FW_MAX_FILTERS)
+		return;
+	memcpy((uint8 *) split_digest(split, i) + 4 * word, &value, 4);
+}
+
+#define WORDS_PER_DIGEST	(FW_DIGEST_LEN / 4)
+
+static void
+end_split(FwSplit *split, int words)
+{
+	if (words >= WORDS_PER_DIGEST)
+	{
+		split->split = true;
+		split->nfilters = Min(words / WORDS_PER_DIGEST - 1, FW_MAX_FILTERS);
+	}
+}
 
 void
 fw_plan_attach(PlannedStmt *pstmt, const uint8 *digest, uint32 risks,
-			   const List *functions)
+			   const List *functions, const FwSplit *split)
 {
+	int			split_words = split->split ?
+		(split->nfilters + 1) * WORDS_PER_DIGEST : 0;
+
 #if PG_VERSION_NUM >= 190000
 	char	   *hex = palloc(FW_DIGEST_LEN * 2 + 1);
 
@@ -42,6 +74,17 @@ fw_plan_attach(PlannedStmt *pstmt, const uint8 *digest, uint32 risks,
 	pstmt->extension_state = lappend(pstmt->extension_state,
 									 makeDefElem("sql_firewall_risks",
 												 (Node *) makeInteger(risks), -1));
+	for (int i = 0; i < split_words; i++)
+	{
+		uint32		word;
+
+		memcpy(&word, split_digest(split, i / WORDS_PER_DIGEST) +
+			   4 * (i % WORDS_PER_DIGEST), 4);
+		pstmt->extension_state = lappend(pstmt->extension_state,
+										 makeDefElem("sql_firewall_split",
+													 (Node *) makeInteger((int32) word),
+													 -1));
+	}
 	if (functions != NIL)
 		pstmt->extension_state = lappend(pstmt->extension_state,
 										 makeDefElem("sql_firewall_functions",
@@ -65,6 +108,16 @@ fw_plan_attach(PlannedStmt *pstmt, const uint8 *digest, uint32 risks,
 		pstmt->invalItems = lappend(pstmt->invalItems, item);
 	}
 
+	for (int i = 0; i < split_words; i++)
+	{
+		PlanInvalItem *item = makeNode(PlanInvalItem);
+
+		item->cacheId = FW_SPLIT_CARRIER_ID;
+		memcpy(&item->hashValue, split_digest(split, i / WORDS_PER_DIGEST) +
+			   4 * (i % WORDS_PER_DIGEST), 4);
+		pstmt->invalItems = lappend(pstmt->invalItems, item);
+	}
+
 	for (int i = 0; i < FW_DIGEST_LEN; i += 4)
 	{
 		PlanInvalItem *item = makeNode(PlanInvalItem);
@@ -82,12 +135,14 @@ fw_plan_attach(PlannedStmt *pstmt, const uint8 *digest, uint32 risks,
  */
 bool
 fw_plan_fetch(const PlannedStmt *pstmt, uint8 *digest, uint32 *risks,
-			  List **functions)
+			  List **functions, FwSplit *split)
 {
 	ListCell   *lc;
+	int			words = 0;
 
 	*risks = 0;
 	*functions = NIL;
+	memset(split, 0, sizeof(*split));
 
 #if PG_VERSION_NUM >= 190000
 	foreach(lc, pstmt->extension_state)
@@ -98,7 +153,14 @@ fw_plan_fetch(const PlannedStmt *pstmt, uint8 *digest, uint32 *risks,
 			*risks = intVal(item->arg);
 		else if (strcmp(item->defname, "sql_firewall_functions") == 0)
 			*functions = (List *) item->arg;
+		else if (strcmp(item->defname, "sql_firewall_split") == 0)
+		{
+			set_split_word(split, words / WORDS_PER_DIGEST,
+						   words % WORDS_PER_DIGEST, (uint32) intVal(item->arg));
+			words++;
+		}
 	}
+	end_split(split, words);
 	foreach(lc, pstmt->extension_state)
 	{
 		DefElem    *item = lfirst_node(DefElem, lc);
@@ -136,7 +198,14 @@ fw_plan_fetch(const PlannedStmt *pstmt, uint8 *digest, uint32 *risks,
 			*risks = item->hashValue;
 		else if (item->cacheId == FW_FUNCTION_CARRIER_ID)
 			*functions = lappend_oid(*functions, item->hashValue);
+		else if (item->cacheId == FW_SPLIT_CARRIER_ID)
+		{
+			set_split_word(split, words / WORDS_PER_DIGEST,
+						   words % WORDS_PER_DIGEST, item->hashValue);
+			words++;
+		}
 	}
+	end_split(split, words);
 	return len == FW_DIGEST_LEN;
 #endif
 }

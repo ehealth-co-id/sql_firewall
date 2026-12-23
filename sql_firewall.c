@@ -82,6 +82,7 @@ typedef struct Statement
 	const PlannedStmt *plan;	/* of an optimizable statement */
 	const List *functions;		/* that it calls */
 	const Node *utility;		/* of a utility statement */
+	const FwSplit *split;		/* of an optimizable one */
 	bool		ddl;
 } Statement;
 
@@ -92,6 +93,7 @@ typedef struct Record
 	char	   *query;			/* NULL if there is nothing to record */
 	FwStatus	status;			/* to learn, or observed or pending */
 	uint32		risks;
+	FwSplit		split;
 	NameData	role;
 	List	   *uses;			/* of the statement, when learned or noted */
 } Record;
@@ -197,6 +199,13 @@ reject(const char *reason, FwKind kind, const FwKey *key, const char *text,
 						  rule, fw_normalize(text)));
 }
 
+static void
+append_hex(StringInfo out, const uint8 *digest)
+{
+	for (int i = 0; i < FW_DIGEST_LEN; i++)
+		appendStringInfo(out, "%02x", digest[i]);
+}
+
 /*
  * sql_firewall.log_decisions: one line per check, to learn why a statement did
  * or didn't match a rule.  Constants are removed from the statement.
@@ -207,9 +216,22 @@ log_decision(const char *decision, FwKind kind, const uint8 *digest,
 {
 	char		hex[FW_DIGEST_LEN * 2 + 1] = "-";
 	char	   *text;
+	StringInfoData parts;
 
 	if (!fw_log_decisions)
 		return;
+	initStringInfo(&parts);
+	if (statement->split && statement->split->split)
+	{
+		appendStringInfoString(&parts, ", base ");
+		append_hex(&parts, statement->split->base);
+		appendStringInfoString(&parts, ", filters");
+		for (int i = 0; i < statement->split->nfilters; i++)
+		{
+			appendStringInfoChar(&parts, ' ');
+			append_hex(&parts, statement->split->filters[i]);
+		}
+	}
 	if (digest)
 		for (int i = 0; i < FW_DIGEST_LEN; i++)
 			sprintf(hex + i * 2, "%02x", digest[i]);
@@ -219,11 +241,11 @@ log_decision(const char *decision, FwKind kind, const uint8 *digest,
 			*p = ' ';
 
 	ereport(LOG,
-			(errmsg("sql_firewall decision: %s, %s%s%s, digest %s: %s",
+			(errmsg("sql_firewall decision: %s, %s%s%s, digest %s%s: %s",
 					decision,
 					kind == FW_KIND_UTILITY ? "utility" : "query",
 					fw_rule_set[0] ? ", rule set " : "", fw_rule_set,
-					hex, text),
+					hex, parts.data, text),
 			 fw_risk_list(risks) && statement->uses ?
 			 errdetail("Risks: %s\nUses: %s", fw_risk_list(risks),
 					   fw_uses_text(statement->uses)) :
@@ -274,7 +296,7 @@ see(const Record *record, FwStatus status)
 	}
 	if (fw_store_see(&record->key, status, record->query,
 					 GetDatabaseEncoding(), record->risks, uses, len,
-					 &record->role) &&
+					 &record->role, &record->split) &&
 		status == FW_PENDING && fw_mode == FW_MODE_LEARNING)
 		ereport(LOG,
 				(errmsg("sql_firewall does not learn DDL into a rule set; it waits for approval: %s",
@@ -381,6 +403,8 @@ check_statement(FwKind kind, const uint8 *digest, uint32 risks,
 
 	make_key(&record->key, kind, digest);
 	record->risks = risks;
+	if (statement->split)
+		record->split = *statement->split;
 	/* learned whether or not the statement has or gets a rule */
 	if (fw_mode == FW_MODE_LEARNING || fw_log_decisions)
 		collect_uses(statement);
@@ -498,7 +522,8 @@ remember(const Record *record)
 	else if (record->status != FW_LEARNED)
 		see(record, record->status);
 	else if (!fw_store_learn(&record->key, record->query,
-							 GetDatabaseEncoding(), record->risks) &&
+							 GetDatabaseEncoding(), record->risks,
+							 &record->split) &&
 			 fw_store_full_warning_due())
 		ereport(WARNING,
 				(errmsg("sql_firewall cannot learn more than %d rules",
@@ -526,6 +551,7 @@ fw_planner(Query *parse, const char *query_string, int cursorOptions,
 #endif
 {
 	uint8		digest[FW_DIGEST_LEN];
+	FwSplit		split;
 	bool		fingerprinted = false;
 	uint32		risks = 0;
 	List	   *functions = NIL;
@@ -533,7 +559,8 @@ fw_planner(Query *parse, const char *query_string, int cursorOptions,
 
 	/* before planning, which scribbles on the query */
 	if (is_active())
-		fingerprinted = fw_fingerprint_query(parse, digest, &risks, &functions);
+		fingerprinted = fw_fingerprint_query(parse, digest, &risks, &functions,
+											 &split);
 
 #if PG_VERSION_NUM >= 190000
 	if (prev_planner)
@@ -551,7 +578,7 @@ fw_planner(Query *parse, const char *query_string, int cursorOptions,
 #endif
 
 	if (fingerprinted)
-		fw_plan_attach(result, digest, risks, functions);
+		fw_plan_attach(result, digest, risks, functions, &split);
 	return result;
 }
 
@@ -565,9 +592,11 @@ check_query(QueryDesc *queryDesc, Record *record)
 
 	uint32		risks;
 	List	   *functions;
-	bool		known = fw_plan_fetch(pstmt, digest, &risks, &functions);
+	FwSplit		split;
+	bool		known = fw_plan_fetch(pstmt, digest, &risks, &functions, &split);
 
 	statement.plan = pstmt;
+	statement.split = known ? &split : NULL;
 	statement.functions = known ? functions : NIL;
 	check_statement(FW_KIND_QUERY, known ? digest : NULL, risks, &statement,
 					record);
