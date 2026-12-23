@@ -22,7 +22,7 @@
 #define FW_DIGEST_LEN	32		/* SHA-256 */
 
 /* Change this whenever fingerprint.c encodes the same statement differently. */
-#define FW_ENCODING_VERSION	1
+#define FW_ENCODING_VERSION	2
 
 #define FW_MAX_PENDING	500
 /* block if the rules were last known to be current longer ago than this (ms) */
@@ -95,6 +95,7 @@ extern int	fw_max_rules;
 extern int	fw_query_size;
 extern char *fw_sensitive_functions;
 extern char *fw_database;
+extern char *fw_rule_set;
 
 /* set while the firewall runs statements of its own, which it doesn't check */
 extern bool fw_internal;
@@ -117,6 +118,7 @@ extern uint32 fw_store_load(const FwRule *rules, uint64 count);
 extern void fw_store_synced(void);
 extern void fw_store_foreach(void (*callback) (FwEntry *entry, void *arg),
 							 void *arg);
+extern bool fw_store_full_warning_due(void);
 extern void fw_count_warning(void);
 extern void fw_count_error(void);
 extern uint64 fw_warning_count(void);

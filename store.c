@@ -30,6 +30,7 @@ typedef struct FwShared
 	int			count[3];		/* entries of each FwStatus */
 	int			unsaved;		/* learned entries not yet inserted */
 	pg_atomic_uint64 synced;	/* when the rules were last current; 0 never */
+	pg_atomic_uint64 full_warned;	/* last warning that the rules are full */
 	pg_atomic_uint64 warnings;
 	pg_atomic_uint64 errors;
 } FwShared;
@@ -75,6 +76,7 @@ fw_store_shmem_startup(void)
 		memset(fw, 0, sizeof(*fw));
 		fw->lock = &GetNamedLWLockTranche("sql_firewall")->lock;
 		pg_atomic_init_u64(&fw->synced, 0);
+		pg_atomic_init_u64(&fw->full_warned, 0);
 		pg_atomic_init_u64(&fw->warnings, 0);
 		pg_atomic_init_u64(&fw->errors, 0);
 	}
@@ -410,6 +412,24 @@ fw_store_foreach(void (*callback) (FwEntry *entry, void *arg), void *arg)
 	while ((entry = hash_seq_search(&seq)) != NULL)
 		callback(entry, arg);
 	LWLockRelease(fw->lock);
+}
+
+/*
+ * Is it time to report again that the rules are full?  Once a minute for the
+ * whole server: otherwise every new statement would add to the log.
+ */
+bool
+fw_store_full_warning_due(void)
+{
+	uint64		last = pg_atomic_read_u64(&fw->full_warned);
+	TimestampTz now = GetCurrentTimestamp();
+
+	if (last != 0 &&
+		!TimestampDifferenceExceeds((TimestampTz) last, now, 60 * 1000))
+		return false;
+	/* of those that get here together, one wins */
+	return pg_atomic_compare_exchange_u64(&fw->full_warned, &last,
+										  (uint64) now);
 }
 
 void

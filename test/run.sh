@@ -385,11 +385,56 @@ pg_ctl restart -s -w -l /tmp/server.log -m fast
 sleep 2
 equals 'lowered max: as many as fit are loaded' "$(approved)" 100
 if grep -q 'could not load 5 rules' /tmp/server.log; then ok 'lowered max: reported'; else not_ok 'lowered max: reported' 'no line'; fi
+mode learning
+printf 'SET work_mem = %s;\n' 2001 2002 2003 | sql -U app >/dev/null
+equals 'full: warned once, not per statement' "$(grep -c 'WARNING:.*cannot learn more than' /tmp/server.log)" 1
 sql -c "SELECT sql_firewall_delete(dbname, rolename, digest) FROM sql_firewall.sql_firewall_statements LIMIT 1" >/dev/null
 echo "sql_firewall.firewall = 'disabled'" > "$PGDATA/mode.conf"
 restart
 equals 'lowered max: only the deleted rule is gone' "$(approved)" "$((before - 1))"
 sql -c 'SELECT sql_firewall_reset()' >/dev/null
+
+# A rule set: databases and roles that share their rules.  The second tenant's
+# table has the same columns in another order, and one more.
+mode disabled
+sql -c 'CREATE DATABASE t1' -c 'CREATE DATABASE t2' \
+	-c 'CREATE ROLE ten1 LOGIN' -c 'CREATE ROLE ten2 LOGIN' -c 'CREATE ROLE loner LOGIN' \
+	-c "ALTER ROLE ten1 SET sql_firewall.rule_set = 'family'" \
+	-c "ALTER ROLE ten2 SET sql_firewall.rule_set = 'family'" >/dev/null
+sql -d t1 -c 'CREATE TABLE p (id int, name text, active bool)' \
+	-c 'GRANT ALL ON p TO ten1, ten2, loner' >/dev/null
+sql -d t2 -c 'CREATE TABLE p (active bool, extra int, name text, id int)' \
+	-c 'GRANT ALL ON p TO ten1, ten2, loner' >/dev/null
+family() {
+	cat <<'SQL'
+SELECT id, name FROM p WHERE active
+INSERT INTO p (id, name, active) VALUES (1, 'x', true)
+INSERT INTO p (id, name, active) VALUES (1, 'x', true), (2, 'y', true)
+INSERT INTO p (name, id) SELECT name, id FROM p
+UPDATE p SET name = 'y', active = false WHERE id = 1
+UPDATE p SET (name, active) = (SELECT 'z'::text, false) WHERE id = 1
+INSERT INTO p (id, name) VALUES (1, 'x') ON CONFLICT DO NOTHING
+DELETE FROM p WHERE id = 1
+SQL
+}
+mode learning
+family | while read -r q; do sql -d t1 -U ten1 -c "$q" >/dev/null; done
+equals 'rule set: stored under its name and no role' "$(settle; sql -c "SELECT count(DISTINCT (dbname, rolename)) || ' ' || min(dbname) || '/' || min(rolename) FROM sql_firewall.rules WHERE dbname IN ('family', 't1')")" '1 family/'
+mode enforcing
+family >"$PGDATA/family"
+while read -r q; do allowed "rule set, other tenant: $q" -d t2 -U ten2 -c "$q"; done <"$PGDATA/family"
+blocked 'rule set: written columns still matter' -d t2 -U ten2 -c 'UPDATE p SET id = 2 WHERE id = 1'
+blocked 'rule set: a role outside it' -d t2 -U loner -c 'DELETE FROM p WHERE id = 1'
+mode disabled
+out=$(sql -d t2 -U ten2 -c "SET sql_firewall.rule_set = 'other'")
+case $out in *'permission denied'*) ok 'rule set: a tenant cannot choose it' ;; *) not_ok 'rule set: a tenant cannot choose it' "$out" ;; esac
+equals 'rule set: rejection approved for all' "$(sql -c "SELECT bool_and(sql_firewall_approve(dbname, rolename, digest)) FROM sql_firewall.sql_firewall_statements WHERE dbname = 'family' AND status = 'pending'")" t
+mode enforcing
+allowed 'rule set: approved rule reaches the other tenant' -d t1 -U ten1 -c 'UPDATE p SET id = 2 WHERE id = 1'
+mode disabled
+out=$(sql -c "ALTER ROLE loner SET sql_firewall.rule_set = '$(printf 'x%.0s' $(seq 1 64))'")
+case $out in *'at most 63 bytes'*) ok 'rule set: name length checked' ;; *) not_ok 'rule set: name length checked' "$out" ;; esac
+rm -f "$PGDATA/family"
 
 # Identity: what one rule does and does not cover.
 mode disabled

@@ -48,6 +48,7 @@ int			fw_max_rules = 5000;
 int			fw_query_size = 1024;
 char	   *fw_sensitive_functions = NULL;
 char	   *fw_database = NULL;
+char	   *fw_rule_set = NULL;
 bool		fw_internal = false;
 
 #define DEFAULT_SENSITIVE_FUNCTIONS \
@@ -104,10 +105,16 @@ statement_text(const Statement *statement)
 	return pnstrdup(source, len);
 }
 
+/*
+ * A session in a rule set shares its rules with every other one in it.  They
+ * are kept under the set's name and no role, which no role can be named.
+ */
 static void
 make_key(FwKey *key, FwKind kind, const uint8 *digest)
 {
-	char	   *dbname = get_database_name(MyDatabaseId);
+	bool		shared = fw_rule_set[0] != '\0';
+	char	   *dbname = shared ? fw_rule_set :
+		get_database_name(MyDatabaseId);
 
 	if (dbname == NULL)
 		ereport(ERROR,
@@ -117,7 +124,8 @@ make_key(FwKey *key, FwKind kind, const uint8 *digest)
 
 	memset(key, 0, sizeof(*key));
 	namestrcpy(&key->dbname, dbname);
-	namestrcpy(&key->rolename, GetUserNameFromId(GetUserId(), false));
+	if (!shared)
+		namestrcpy(&key->rolename, GetUserNameFromId(GetUserId(), false));
 	key->kind = kind;
 	memcpy(key->digest, digest, FW_DIGEST_LEN);
 }
@@ -150,6 +158,8 @@ static void
 reject(const char *reason, FwKind kind, const FwKey *key, const char *text)
 {
 	char	   *rule = "";
+	char	   *set = fw_rule_set[0] ?
+		psprintf(", rule set \"%s\"", fw_rule_set) : "";
 
 	if (key)
 	{
@@ -164,10 +174,10 @@ reject(const char *reason, FwKind kind, const FwKey *key, const char *text)
 	}
 
 	fw_violation("Prohibited SQL statement",
-				 psprintf("%s: role \"%s\" (%u), database \"%s\" (%u), %s statement%s. Statement: %s",
+				 psprintf("%s: role \"%s\" (%u), database \"%s\" (%u)%s, %s statement%s. Statement: %s",
 						  reason, GetUserNameFromId(GetUserId(), false),
 						  GetUserId(), get_database_name(MyDatabaseId),
-						  MyDatabaseId,
+						  MyDatabaseId, set,
 						  kind == FW_KIND_UTILITY ? "utility" : "optimizable",
 						  rule, fw_normalize(text)));
 }
@@ -194,8 +204,11 @@ log_decision(const char *decision, FwKind kind, const uint8 *digest,
 			*p = ' ';
 
 	ereport(LOG,
-			(errmsg("sql_firewall decision: %s, %s, digest %s: %s", decision,
-					kind == FW_KIND_UTILITY ? "utility" : "query", hex, text),
+			(errmsg("sql_firewall decision: %s, %s%s%s, digest %s: %s",
+					decision,
+					kind == FW_KIND_UTILITY ? "utility" : "query",
+					fw_rule_set[0] ? ", rule set " : "", fw_rule_set,
+					hex, text),
 			 errhidestmt(true),
 			 errhidecontext(true)));
 }
@@ -279,13 +292,14 @@ remember(const Record *record)
 		fw_store_add_pending(&record->key, record->query,
 							 GetDatabaseEncoding());
 	else if (!fw_store_learn(&record->key, record->query,
-							 GetDatabaseEncoding()))
+							 GetDatabaseEncoding()) &&
+			 fw_store_full_warning_due())
 		ereport(WARNING,
 				(errmsg("sql_firewall cannot learn more than %d rules",
 						fw_max_rules),
 				 errdetail_log("Not learned for role \"%s\", database \"%s\": %s",
-							   NameStr(record->key.rolename),
-							   NameStr(record->key.dbname), record->query),
+							   GetUserNameFromId(GetUserId(), false),
+							   get_database_name(MyDatabaseId), record->query),
 				 errhint("Raise sql_firewall.max and restart, or delete unused rules.")));
 }
 
@@ -475,6 +489,19 @@ check_sensitive_functions(char **newval, void **extra, GucSource source)
 	return ok;
 }
 
+/* The name has to fit where a database name goes in a rule. */
+static bool
+check_rule_set(char **newval, void **extra, GucSource source)
+{
+	if (strlen(*newval) >= NAMEDATALEN)
+	{
+		GUC_check_errdetail("A rule set name is at most %d bytes long.",
+							NAMEDATALEN - 1);
+		return false;
+	}
+	return true;
+}
+
 void
 _PG_init(void)
 {
@@ -512,6 +539,12 @@ _PG_init(void)
 							   PGC_SIGHUP, GUC_LIST_INPUT,
 							   check_sensitive_functions,
 							   assign_sensitive_functions, NULL);
+
+	DefineCustomStringVariable("sql_firewall.rule_set",
+							   "Sets the shared rule set of a role or database.",
+							   "Empty, each database and role has rules of its own.",
+							   &fw_rule_set, "",
+							   PGC_SUSET, 0, check_rule_set, NULL, NULL);
 
 	DefineCustomStringVariable("sql_firewall.database",
 							   "Sets the database that holds the rules.",

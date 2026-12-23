@@ -567,23 +567,63 @@ put_values(Walker *c, const List *rows)
  * A target list.  For INSERT and UPDATE, resno is the column number in the
  * target table, so write the column's name instead.
  */
+typedef struct Written
+{
+	const TargetEntry *tle;
+	const char *column;			/* NULL if it writes none */
+	int			position;
+} Written;
+
+/* Written columns by name, then the other entries in their own order. */
+static int
+compare_written(const void *a, const void *b)
+{
+	const Written *x = a;
+	const Written *y = b;
+
+	if (x->column && y->column)
+		return strcmp(x->column, y->column);
+	if (x->column || y->column)
+		return x->column ? -1 : 1;
+	return x->position - y->position;
+}
+
+/*
+ * PostgreSQL orders written columns by their place in the table, which differs
+ * between databases that share a rule set.  So they are encoded by name.
+ */
 static void
 put_target_list(Walker *c, const List *list, Oid target)
 {
+	Written    *entries = palloc_array(Written, list_length(list));
 	ListCell   *lc;
+	int			n = 0;
 
-	put_tag(c, FW_LIST);
-	put_int(c, list_length(list));
 	foreach(lc, list)
 	{
 		const TargetEntry *tle = lfirst_node(TargetEntry, lc);
+
+		entries[n].tle = tle;
+		entries[n].column = OidIsValid(target) && !tle->resjunk ?
+			get_attname(target, tle->resno, true) : NULL;
+		entries[n].position = n;
+		n++;
+	}
+	if (OidIsValid(target))
+		qsort(entries, n, sizeof(Written), compare_written);
+
+	put_tag(c, FW_LIST);
+	put_int(c, n);
+	for (int i = 0; i < n; i++)
+	{
+		const TargetEntry *tle = entries[i].tle;
 
 		put_tag(c, FW_TARGETENTRY);
 		put_node(c, tle->expr);
 		if (!OidIsValid(target))
 			put_int(c, tle->resno);
 		else if (!tle->resjunk)
-			put_str(c, get_attname(target, tle->resno, true));
+			put_str(c, entries[i].column);
 		put_int(c, tle->ressortgroupref);
 		put_int(c, tle->resjunk);
 	}
