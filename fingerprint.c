@@ -37,6 +37,7 @@
 #include "nodes/value.h"
 #include "parser/parsetree.h"
 #include "utils/guc.h"
+#include "rewrite/rewriteManip.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/syscache.h"
@@ -70,7 +71,15 @@ typedef enum FwTag
 	FW_SETTODEFAULT, FW_CURRENTOF, FW_NEXTVALUE, FW_INFERENCEELEM,
 	FW_RETURNING,
 	/* variants */
-	FW_CONST_FREE, FW_CONST_PINNED, FW_CONST_OBJECT, FW_COLLAPSED
+	FW_CONST_FREE, FW_CONST_PINNED, FW_CONST_OBJECT, FW_COLLAPSED,
+
+	/*
+	 * A node that uses a field not all supported versions have.  Such a field
+	 * is written only then, so that other nodes encode alike everywhere; the
+	 * leading tag says which layout follows.
+	 */
+	FW_QUERY_MERGE, FW_VAR_RETURNING, FW_WINDOWFUNC_EXT, FW_ONCONFLICT_LOCK, FW_XML_INDENT, FW_TABLEFUNC_EXT, FW_WINDOWCLAUSE_RUN,
+	FW_JSONCONSTRUCTOR_FORMAT
 } FwTag;
 
 typedef struct Walker
@@ -536,7 +545,9 @@ put_bool_expr(Walker *c, const BoolExpr *node)
 		put_encoded(c, operands[i]);
 }
 
-/* Rows of VALUES with the same encoding are written once. */
+/*
+ * Rows of VALUES are sorted, and rows with the same encoding are written once.
+ */
 static void
 put_values(Walker *c, const List *rows)
 {
@@ -555,6 +566,7 @@ put_values(Walker *c, const List *rows)
 		if (i == n)
 			seen[n++] = row;
 	}
+	qsort(seen, n, sizeof(StringInfo), compare_encoded);
 
 	put_int(c, n);
 	for (int i = 0; i < n; i++)
@@ -643,6 +655,8 @@ put_query(Walker *c, const Query *n)
 {
 	bool		writes_columns = (n->commandType == CMD_INSERT ||
 								  n->commandType == CMD_UPDATE);
+	bool		merge = false;
+	List	   *rtable = n->rtable;
 
 	if (n->utilityStmt != NULL)
 	{
@@ -652,7 +666,30 @@ put_query(Walker *c, const Query *n)
 
 	c->queries = lcons((void *) n, c->queries);
 
-	put_tag(c, FW_QUERY);
+#if PG_VERSION_NUM >= 170000
+	merge = n->mergeTargetRelation != 0 || n->mergeJoinCondition != NULL;
+#endif
+#if PG_VERSION_NUM >= 180000
+
+	/*
+	 * PostgreSQL 18 adds an entry for GROUP BY at the end of the range table.
+	 * put_var() writes the grouped expressions themselves, as older versions
+	 * see them.
+	 */
+	if (n->hasGroupRTE)
+	{
+		ListCell   *lc;
+
+		rtable = list_copy(rtable);
+		foreach(lc, rtable)
+		{
+			if (lfirst_node(RangeTblEntry, lc)->rtekind == RTE_GROUP)
+				rtable = foreach_delete_current(rtable, lc);
+		}
+	}
+#endif
+
+	put_tag(c, merge ? FW_QUERY_MERGE : FW_QUERY);
 	put_int(c, n->commandType);
 	put_int(c, n->override);
 	put_int(c, n->resultRelation);
@@ -661,7 +698,7 @@ put_query(Walker *c, const Query *n)
 	put_int(c, n->groupDistinct);
 	put_int(c, n->limitOption);
 	put_node(c, n->cteList);
-	put_node(c, n->rtable);
+	put_node(c, rtable);
 	put_node(c, n->jointree);
 	put_node(c, n->mergeActionList);
 	put_target_list(c, n->targetList,
@@ -680,8 +717,11 @@ put_query(Walker *c, const Query *n)
 	put_node(c, n->setOperations);
 	put_node(c, n->withCheckOptions);
 #if PG_VERSION_NUM >= 170000
-	put_int(c, n->mergeTargetRelation);
-	put_node(c, n->mergeJoinCondition);
+	if (merge)
+	{
+		put_int(c, n->mergeTargetRelation);
+		put_node(c, n->mergeJoinCondition);
+	}
 #endif
 
 	c->queries = list_delete_first(c->queries);
@@ -746,9 +786,6 @@ put_range_table_entry(Walker *c, const RangeTblEntry *n)
 	put_int(c, n->lateral);
 	put_int(c, n->inh);
 	put_node(c, n->securityQuals);
-#if PG_VERSION_NUM >= 180000
-	put_node(c, n->groupexprs);
-#endif
 }
 
 static void
@@ -764,10 +801,26 @@ put_var(Walker *c, const Var *n)
 		return;
 	}
 	rte = rt_fetch(n->varno, query->rtable);
+#if PG_VERSION_NUM >= 180000
+	if (rte->rtekind == RTE_GROUP)
+	{
+		Node	   *grouped = copyObject(list_nth(rte->groupexprs,
+												  n->varattno - 1));
+
+		IncrementVarSublevelsUp(grouped, n->varlevelsup, 0);
+		put_node(c, grouped);
+		return;
+	}
+#endif
 	if (rte->rtekind == RTE_RELATION && n->varattno != 0)
 		name = get_attname(rte->relid, n->varattno, true);
 
+#if PG_VERSION_NUM >= 180000
+	put_tag(c, n->varreturningtype != VAR_RETURNING_DEFAULT ?
+			FW_VAR_RETURNING : FW_VAR);
+#else
 	put_tag(c, FW_VAR);
+#endif
 	put_int(c, n->varno);
 	put_int(c, n->varlevelsup);
 	put_str(c, name);
@@ -777,7 +830,8 @@ put_var(Walker *c, const Var *n)
 	put_int(c, n->vartypmod);
 	put_collation(c, n->varcollid);
 #if PG_VERSION_NUM >= 180000
-	put_int(c, n->varreturningtype);
+	if (n->varreturningtype != VAR_RETURNING_DEFAULT)
+		put_int(c, n->varreturningtype);
 #endif
 }
 
@@ -802,6 +856,73 @@ put_var(Walker *c, const Var *n)
 #define END_CASE \
 			break; \
 		}
+
+/* Does the node use a field that only newer versions have? */
+static bool
+windowfunc_extended(const WindowFunc *n)
+{
+#if PG_VERSION_NUM >= 190000
+	if (n->ignore_nulls != 0)
+		return true;
+#endif
+#if PG_VERSION_NUM >= 170000
+	return n->runCondition != NIL;
+#else
+	return false;
+#endif
+}
+
+static bool
+onconflict_locks(const OnConflictExpr *n)
+{
+#if PG_VERSION_NUM >= 190000
+	return n->lockStrength != 0;
+#else
+	return false;
+#endif
+}
+
+static bool
+xml_indented(const XmlExpr *n)
+{
+#if PG_VERSION_NUM >= 160000
+	return n->indent;
+#else
+	return false;
+#endif
+}
+
+static bool
+tablefunc_extended(const TableFunc *n)
+{
+#if PG_VERSION_NUM >= 170000
+	return n->functype != TFT_XMLTABLE;
+#else
+	return false;
+#endif
+}
+
+static bool
+windowclause_run(const WindowClause *n)
+{
+#if PG_VERSION_NUM < 170000
+	return n->runCondition != NIL;
+#else
+	return false;
+#endif
+}
+
+#if PG_VERSION_NUM >= 160000
+static bool
+jsonconstructor_formatted(const JsonConstructorExpr *n)
+{
+#if PG_VERSION_NUM >= 190000
+	return n->format != NULL;
+#else
+	return false;
+#endif
+}
+#endif
 
 /* Function, aggregate and window function calls. */
 static bool
@@ -848,7 +969,8 @@ put_call_node(Walker *c, const void *node)
 			INT(agglevelsup);
 			END_CASE
 
-			NODE_CASE(WindowFunc, FW_WINDOWFUNC)
+			NODE_CASE(WindowFunc, windowfunc_extended(n) ?
+					  FW_WINDOWFUNC_EXT : FW_WINDOWFUNC)
 			FUNC(winfnoid);
 			TYPE(wintype);
 			COLL(wincollid);
@@ -859,10 +981,13 @@ put_call_node(Walker *c, const void *node)
 			INT(winstar);
 			INT(winagg);
 #if PG_VERSION_NUM >= 170000
-			NODE(runCondition);
-#endif
+			if (windowfunc_extended(n))
+			{
+				NODE(runCondition);
 #if PG_VERSION_NUM >= 190000
-			INT(ignore_nulls);
+				INT(ignore_nulls);
+#endif
+			}
 #endif
 			END_CASE
 #if PG_VERSION_NUM >= 170000
@@ -1195,7 +1320,8 @@ put_jointree_node(Walker *c, const void *node)
 			NODE(quals);
 			END_CASE
 
-			NODE_CASE(OnConflictExpr, FW_ONCONFLICT)
+			NODE_CASE(OnConflictExpr, onconflict_locks(n) ?
+					  FW_ONCONFLICT_LOCK : FW_ONCONFLICT)
 			const Query *query = outer_query(c, 0);
 
 			if (!query)
@@ -1210,7 +1336,8 @@ put_jointree_node(Walker *c, const void *node)
 			INT(exclRelIndex);
 			NODE(exclRelTlist);
 #if PG_VERSION_NUM >= 190000
-			INT(lockStrength);
+			if (onconflict_locks(n))
+				INT(lockStrength);
 #endif
 			END_CASE
 
@@ -1256,9 +1383,11 @@ put_clause_node(Walker *c, const void *node)
 			NODE(repeatable);
 			END_CASE
 
-			NODE_CASE(TableFunc, FW_TABLEFUNC)
+			NODE_CASE(TableFunc, tablefunc_extended(n) ?
+					  FW_TABLEFUNC_EXT : FW_TABLEFUNC)
 #if PG_VERSION_NUM >= 170000
-			INT(functype);
+			if (tablefunc_extended(n))
+				INT(functype);
 #endif
 			NODE(ns_uris);
 			NODE(ns_names);
@@ -1279,9 +1408,12 @@ put_clause_node(Walker *c, const void *node)
 			}
 			INT(ordinalitycol);
 #if PG_VERSION_NUM >= 170000
-			NODE(colvalexprs);
-			NODE(passingvalexprs);
-			NODE(plan);
+			if (tablefunc_extended(n))
+			{
+				NODE(colvalexprs);
+				NODE(passingvalexprs);
+				NODE(plan);
+			}
 #endif
 			END_CASE
 
@@ -1289,10 +1421,7 @@ put_clause_node(Walker *c, const void *node)
 			INT(tleSortGroupRef);
 			OPER(eqop);
 			OPER(sortop);
-			INT(nulls_first);
-#if PG_VERSION_NUM >= 180000
-			INT(reverse_sort);
-#endif
+			INT(nulls_first);	/* sortop gives the direction */
 			END_CASE
 
 			NODE_CASE(GroupingSet, FW_GROUPINGSET)
@@ -1300,14 +1429,16 @@ put_clause_node(Walker *c, const void *node)
 			NODE(content);
 			END_CASE
 
-			NODE_CASE(WindowClause, FW_WINDOWCLAUSE)
+			NODE_CASE(WindowClause, windowclause_run(n) ?
+					  FW_WINDOWCLAUSE_RUN : FW_WINDOWCLAUSE)
 			NODE(partitionClause);
 			NODE(orderClause);
 			INT(frameOptions);
 			NODE(startOffset);
 			NODE(endOffset);
 #if PG_VERSION_NUM < 170000
-			NODE(runCondition);
+			if (windowclause_run(n))
+				NODE(runCondition);
 #endif
 			FUNC(startInRangeFunc);
 			FUNC(endInRangeFunc);
@@ -1400,7 +1531,7 @@ put_json_node(Walker *c, const void *node)
 {
 	switch (nodeTag(node))
 	{
-			NODE_CASE(XmlExpr, FW_XML)
+			NODE_CASE(XmlExpr, xml_indented(n) ? FW_XML_INDENT : FW_XML)
 			INT(op);
 			STR(name);
 			NODE(named_args);
@@ -1409,9 +1540,6 @@ put_json_node(Walker *c, const void *node)
 			INT(xmloption);
 			TYPE(type);
 			INT(typmod);
-#if PG_VERSION_NUM >= 160000
-			INT(indent);
-#endif
 			END_CASE
 #if PG_VERSION_NUM >= 160000
 			NODE_CASE(JsonFormat, FW_JSONFORMAT)
@@ -1431,7 +1559,8 @@ put_json_node(Walker *c, const void *node)
 			NODE(format);
 			END_CASE
 
-			NODE_CASE(JsonConstructorExpr, FW_JSONCONSTRUCTOR)
+			NODE_CASE(JsonConstructorExpr, jsonconstructor_formatted(n) ?
+					  FW_JSONCONSTRUCTOR_FORMAT : FW_JSONCONSTRUCTOR)
 			INT(type);
 			NODE(args);
 			NODE(func);
@@ -1440,7 +1569,8 @@ put_json_node(Walker *c, const void *node)
 			INT(absent_on_null);
 			INT(unique);
 #if PG_VERSION_NUM >= 190000
-			NODE(format);
+			if (jsonconstructor_formatted(n))
+				NODE(format);
 #endif
 			END_CASE
 
@@ -1807,6 +1937,24 @@ put_application_name(Walker *c, const VariableSetStmt *stmt)
 	return true;
 }
 
+/* FETCH and MOVE, whatever the cursor is called. */
+static void
+put_fetch(Walker *c, const FetchStmt *stmt)
+{
+	put_str(c, "fetch");
+	put_int(c, stmt->ismove);
+	put_int(c, stmt->direction);
+	put_str(c, psprintf("%ld", stmt->howMany));
+}
+
+/* CLOSE of one cursor, whatever it is called, or CLOSE ALL. */
+static void
+put_close(Walker *c, const ClosePortalStmt *stmt)
+{
+	put_str(c, "close");
+	put_int(c, stmt->portalname == NULL);
+}
+
 /* Where CREATE TABLE AS and SELECT INTO put their result. */
 static void
 put_into(Walker *c, const CreateTableAsStmt *stmt)
@@ -1854,6 +2002,14 @@ fw_fingerprint_utility(const Node *stmt, const char *statement, uint8 *digest)
 	{
 		case T_TransactionStmt:
 			done = put_savepoint(&c, (const TransactionStmt *) stmt);
+			break;
+		case T_FetchStmt:
+			put_fetch(&c, (const FetchStmt *) stmt);
+			done = true;
+			break;
+		case T_ClosePortalStmt:
+			put_close(&c, (const ClosePortalStmt *) stmt);
+			done = true;
 			break;
 		case T_VariableSetStmt:
 			done = put_application_name(&c, (const VariableSetStmt *) stmt);

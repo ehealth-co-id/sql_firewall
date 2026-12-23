@@ -128,7 +128,7 @@ SortGroupClause.eqop object
 SortGroupClause.sortop object
 SortGroupClause.nulls_first structure
 SortGroupClause.hashable ignored
-SortGroupClause.reverse_sort structure
+SortGroupClause.reverse_sort ignored
 
 GroupingSet.type ignored
 GroupingSet.kind structure

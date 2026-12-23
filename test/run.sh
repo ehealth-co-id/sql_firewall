@@ -457,6 +457,12 @@ pair 'alias'               allowed 'SELECT v FROM items WHERE id = 1'           
 pair 'operand order'       allowed "SELECT v FROM items WHERE id = 1 AND v = 'x'" "SELECT v FROM items WHERE v = 'y' AND id = 2"
 pair 'IN list length'      allowed 'SELECT v FROM items WHERE id IN (1,2)'       'SELECT v FROM items WHERE id IN (1,2,3,4)'
 pair 'VALUES rows'         allowed "INSERT INTO items VALUES (1,'a'),(2,'b')"    "INSERT INTO items VALUES (3,'c'),(4,'d'),(5,'e')"
+pair 'VALUES row order'    allowed "INSERT INTO items VALUES (1,'a'),(2,NULL)"   "INSERT INTO items VALUES (3,NULL),(4,'b')"
+pair 'other cursor name'   allowed 'BEGIN; DECLARE c2 CURSOR FOR SELECT v FROM items WHERE id = 1; FETCH 2 FROM c2; CLOSE c2; COMMIT' 'BEGIN; DECLARE c3 CURSOR FOR SELECT v FROM items WHERE id = 1; FETCH 2 FROM c3; CLOSE c3; COMMIT'
+pair 'FETCH count'         blocked 'BEGIN; DECLARE c4 CURSOR FOR SELECT v FROM items WHERE id = 1; FETCH 3 FROM c4; COMMIT' 'BEGIN; DECLARE c4 CURSOR FOR SELECT v FROM items WHERE id = 1; FETCH 4 FROM c4; COMMIT'
+pair 'CLOSE ALL'           blocked 'BEGIN; DECLARE c5 CURSOR FOR SELECT v FROM items WHERE id = 1; CLOSE c5; COMMIT' 'BEGIN; DECLARE c5 CURSOR FOR SELECT v FROM items WHERE id = 1; CLOSE ALL; COMMIT'
+pair 'grouped, from a subquery' allowed 'SELECT v, (SELECT count(*) FROM other.items o WHERE o.v = t.v) FROM items t GROUP BY t.v' 'SELECT x.v, (SELECT count(*) FROM other.items y WHERE y.v = x.v) FROM items x GROUP BY x.v'
+pair 'grouping column'     blocked 'SELECT count(*) FROM items GROUP BY v'        'SELECT count(*) FROM items GROUP BY id'
 pair 'LIMIT value'         allowed 'SELECT v FROM items LIMIT 1'                 'SELECT v FROM items LIMIT 1000000'
 pair 'tautology'           blocked 'SELECT v FROM items WHERE id = 7'            'SELECT v FROM items WHERE id = 7 OR 1 = 1'
 pair 'boolean constant'    blocked 'SELECT v FROM items WHERE true'              'SELECT v FROM items WHERE false'
