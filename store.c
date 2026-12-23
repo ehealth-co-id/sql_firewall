@@ -43,6 +43,7 @@ typedef struct FwShared
 	pg_atomic_uint64 errors;
 	uint64		recorded;		/* entries ever put in recent[] */
 	pg_atomic_uint64 generation;	/* how often the rules were loaded */
+	pg_atomic_uint64 objects_generation;	/* changes to known objects */
 	FwRecent	recent[FW_MAX_RECENT];
 } FwShared;
 
@@ -79,6 +80,8 @@ typedef struct ColumnEntry
 	bool		saved;			/* learned, and already saved */
 	bool		seen;			/* used by fw_store_load_columns() */
 } ColumnEntry;
+
+static void objects_changed(void);
 
 static Size
 entry_size(void)
@@ -135,6 +138,7 @@ fw_store_shmem_startup(void)
 		pg_atomic_init_u64(&fw->warnings, 0);
 		pg_atomic_init_u64(&fw->errors, 0);
 		pg_atomic_init_u64(&fw->generation, 1);
+		pg_atomic_init_u64(&fw->objects_generation, 1);
 	}
 	fw_rules = ShmemInitHash("sql_firewall rules", table_size(),
 #if PG_VERSION_NUM < 190000
@@ -815,6 +819,7 @@ fw_store_learn_object(const FwObjectKey *key)
 		entry->saved = false;
 		fw->unsaved_objects++;
 	}
+	objects_changed();
 	LWLockRelease(fw->lock);
 
 	return room;
@@ -930,6 +935,7 @@ fw_store_load_objects(const FwObject *objects, uint64 count)
 		entry->sealed = objects[i].sealed;
 		entry->templated = objects[i].templated;
 	}
+	objects_changed();
 	LWLockRelease(fw->lock);
 
 	return dropped;
@@ -1015,6 +1021,7 @@ fw_store_learn_column(const FwObjectKey *object, const char *column)
 		entry->saved = false;
 		fw->unsaved_columns++;
 	}
+	objects_changed();
 	LWLockRelease(fw->lock);
 
 	return room;
@@ -1109,6 +1116,7 @@ fw_store_load_columns(const FwColumnKey *columns, uint64 count)
 			fw->unsaved_columns--;
 		entry->approved = true;
 	}
+	objects_changed();
 	LWLockRelease(fw->lock);
 
 	return dropped;
@@ -1134,6 +1142,7 @@ fw_store_forget_objects(void)
 			if (!column->approved)
 				remove_column(column);
 	}
+	objects_changed();
 	LWLockRelease(fw->lock);
 }
 
@@ -1213,6 +1222,19 @@ fw_store_count_checks(const char *dbname, const char *rolename, uint32 checks)
 }
 
 /* ---------------- for templates ---------------- */
+
+/* Changes whenever a table, function or column may have become known or not. */
+uint64
+fw_store_objects_generation(void)
+{
+	return pg_atomic_read_u64(&fw->objects_generation);
+}
+
+static void
+objects_changed(void)
+{
+	pg_atomic_fetch_add_u64(&fw->objects_generation, 1);
+}
 
 /* Changes whenever the rules may have. */
 uint64

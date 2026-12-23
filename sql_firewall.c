@@ -32,6 +32,9 @@
 #include "tcop/utility.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
+#include "utils/hsearch.h"
+#include "utils/inval.h"
+#include "utils/syscache.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/plancache.h"
@@ -92,6 +95,7 @@ typedef struct Statement
 	const List *functions;		/* that it calls */
 	const Node *utility;		/* of a utility statement */
 	const FwSplit *split;		/* of an optimizable one */
+	struct CachedUses *cached;	/* where uses came from */
 	bool		ddl;
 } Statement;
 
@@ -107,6 +111,64 @@ typedef struct Record
 	NameData	role;
 	List	   *uses;			/* of the statement, when learned or noted */
 } Record;
+
+/*
+ * The database's and the role's names are asked for several times for every
+ * statement without a rule, so they are kept.  A connected database can't be
+ * renamed; a role can.
+ */
+static const char *
+my_database_name(void)
+{
+	static NameData name;
+	static bool known = false;
+
+	if (!known)
+	{
+		char	   *found = get_database_name(MyDatabaseId);
+
+		if (found == NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_UNDEFINED_DATABASE),
+					 errmsg("sql_firewall could not find the name of database %u",
+							MyDatabaseId)));
+		namestrcpy(&name, found);
+		known = true;
+	}
+	return NameStr(name);
+}
+
+static Oid	named_role = InvalidOid;
+
+static void
+#if PG_VERSION_NUM >= 190000
+forget_role(Datum arg, SysCacheIdentifier cacheid, uint32 hashvalue)
+#else
+forget_role(Datum arg, int cacheid, uint32 hashvalue)
+#endif
+{
+	named_role = InvalidOid;
+}
+
+static const NameData *
+my_role_name(void)
+{
+	static NameData name;
+	static bool registered = false;
+	Oid			role = GetUserId();
+
+	if (!registered)
+	{
+		CacheRegisterSyscacheCallback(AUTHOID, forget_role, (Datum) 0);
+		registered = true;
+	}
+	if (role != named_role)
+	{
+		namestrcpy(&name, GetUserNameFromId(role, false));
+		named_role = role;
+	}
+	return &name;
+}
 
 /* Copy one statement out of its source string. */
 static char *
@@ -136,19 +198,12 @@ static void
 make_key(FwKey *key, FwKind kind, const uint8 *digest)
 {
 	bool		shared = fw_rule_set[0] != '\0';
-	char	   *dbname = shared ? fw_rule_set :
-		get_database_name(MyDatabaseId);
-
-	if (dbname == NULL)
-		ereport(ERROR,
-				(errcode(ERRCODE_UNDEFINED_DATABASE),
-				 errmsg("sql_firewall could not find the name of database %u",
-						MyDatabaseId)));
+	const char *dbname = shared ? fw_rule_set : my_database_name();
 
 	memset(key, 0, sizeof(*key));
 	namestrcpy(&key->dbname, dbname);
 	if (!shared)
-		namestrcpy(&key->rolename, GetUserNameFromId(GetUserId(), false));
+		key->rolename = *my_role_name();
 	key->kind = kind;
 	memcpy(key->digest, digest, FW_DIGEST_LEN);
 }
@@ -333,18 +388,108 @@ log_decision(const char *decision, FwKind kind, const uint8 *digest,
 			 errhidecontext(true)));
 }
 
-/* Collect what the statement uses, once, to outlive its transaction. */
+/*
+ * What statements use, by their keys.  The digest covers the names, so only a
+ * change to a table that leaves it alone, such as to a row security policy,
+ * can make an entry wrong: any change to a table empties the cache.
+ */
+typedef struct CachedUses
+{
+	FwKey		key;			/* must be first */
+	List	   *uses;
+	uint64		judged;			/* objects' generation of unknown, or 0 */
+	uint32		unknown;		/* FW_RISK_UNKNOWN_* of the uses */
+} CachedUses;
+
+static HTAB *uses_cache = NULL;
+static MemoryContext uses_context = NULL;
+static bool uses_stale = false;
+
 static void
-collect_uses(Statement *statement)
+forget_uses(Datum arg, Oid relid)
+{
+	uses_stale = true;
+}
+
+static List *
+copy_uses(const List *uses)
+{
+	List	   *result = NIL;
+	ListCell   *lc;
+
+	foreach(lc, uses)
+	{
+		const FwUse *use = lfirst(lc);
+		FwUse	   *copy = palloc(sizeof(FwUse));
+		ListCell   *column;
+
+		copy->action = use->action;
+		copy->name = pstrdup(use->name);
+		copy->columns = NIL;
+		foreach(column, use->columns)
+			copy->columns = lappend(copy->columns, pstrdup(lfirst(column)));
+		result = lappend(result, copy);
+	}
+	return result;
+}
+
+static void
+reset_uses_cache(void)
+{
+	HASHCTL		info = {.keysize = sizeof(FwKey), .entrysize = sizeof(CachedUses)};
+
+	if (!uses_context)
+		CacheRegisterRelcacheCallback(forget_uses, (Datum) 0);
+	else
+	{
+		/*
+		 * A statement still running may hold the old entries, so they stay
+		 * until its transaction ends.
+		 */
+		MemoryContextSetParent(uses_context, TopTransactionContext);
+	}
+	uses_context = AllocSetContextCreate(TopMemoryContext,
+										 "sql_firewall uses",
+										 ALLOCSET_DEFAULT_SIZES);
+	info.hcxt = uses_context;
+	uses_cache = hash_create("sql_firewall uses", 64, &info,
+							 HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	uses_stale = false;
+}
+
+/*
+ * Collect what the statement uses, once, to outlive its transaction.  Reading
+ * the names from the catalogs costs more than all the rest of a check.
+ */
+static void
+collect_uses(Statement *statement, const FwKey *key)
 {
 	MemoryContext old;
+	CachedUses *cached;
+	List	   *uses;
 
 	if (statement->uses || !statement->plan)
 		return;
-	old = MemoryContextSwitchTo(PortalContext ? PortalContext :
-								CurrentMemoryContext);
-	statement->uses = fw_collect_uses(statement->plan, statement->functions);
-	MemoryContextSwitchTo(old);
+	if (!uses_cache || hash_get_num_entries(uses_cache) >= 500 ||
+		(uses_stale && hash_get_num_entries(uses_cache) > 0))
+		reset_uses_cache();
+
+	cached = hash_search(uses_cache, key, HASH_FIND, NULL);
+	if (!cached)
+	{
+		/* the lookups leave memory behind, so collect outside the cache */
+		old = MemoryContextSwitchTo(PortalContext ? PortalContext :
+									CurrentMemoryContext);
+		uses = fw_collect_uses(statement->plan, statement->functions);
+		MemoryContextSwitchTo(uses_context);
+		uses = copy_uses(uses);
+		MemoryContextSwitchTo(old);
+		cached = hash_search(uses_cache, key, HASH_ENTER, NULL);
+		cached->uses = uses;
+		cached->judged = 0;
+	}
+	statement->uses = cached->uses;
+	statement->cached = cached;
 }
 
 /* Note a statement that has no rule; see fw_store_see(). */
@@ -407,9 +552,14 @@ static uint32
 unknown_checks(const FwKey *key, const Statement *statement)
 {
 	uint32		checks = 0;
+	CachedUses *cached = statement->cached;
+	uint64		generation = fw_store_objects_generation();
 	ListCell   *lc;
 
-	if (statement->uses)
+	/* judged already, and nothing has become known or unknown since */
+	if (cached && cached->judged == generation)
+		checks = cached->unknown;
+	else if (statement->uses)
 	{
 		int			count = list_length(statement->uses);
 		FwObjectKey *keys = palloc(count * sizeof(FwObjectKey));
@@ -437,6 +587,11 @@ unknown_checks(const FwKey *key, const Statement *statement)
 				checks |= FW_RISK_UNKNOWN_COLUMN;
 			i++;
 		}
+		if (cached)
+		{
+			cached->unknown = checks;
+			cached->judged = generation;
+		}
 	}
 	if (statement->utility && needs_knowing(statement->utility))
 		checks |= FW_RISK_UNKNOWN_UTILITY;
@@ -447,10 +602,7 @@ unknown_checks(const FwKey *key, const Statement *statement)
 static void
 count_checks(const char *rolename, uint32 checks)
 {
-	const char *dbname = get_database_name(MyDatabaseId);
-
-	if (dbname)
-		fw_store_count_checks(dbname, rolename, checks);
+	fw_store_count_checks(my_database_name(), rolename, checks);
 }
 
 /* Are all the tables of the statement enabled for templates? */
@@ -568,7 +720,7 @@ check_statement(FwKind kind, const uint8 *digest, uint32 risks,
 		record->split = *statement->split;
 	/* learned whether or not the statement has or gets a rule */
 	if (fw_mode == FW_MODE_LEARNING || fw_log_decisions)
-		collect_uses(statement);
+		collect_uses(statement, &record->key);
 	if (fw_mode == FW_MODE_LEARNING)
 		record->uses = statement->uses;
 	check = fw_store_check(&record->key);
@@ -588,19 +740,18 @@ check_statement(FwKind kind, const uint8 *digest, uint32 risks,
 		return;
 	}
 
-	text = statement_text(statement);
-
 	/* without the rules, don't claim that there is none for this statement */
 	if (check == FW_NOT_LOADED && fw_mode != FW_MODE_LEARNING)
 	{
+		text = statement_text(statement);
 		fw_violation("SQL firewall rules are not loaded",
 					 psprintf("The rules in database \"%s\" are not loaded or not current. Statement: %s",
 							  fw_database, fw_normalize(text)));
 		return;
 	}
 
-	namestrcpy(&record->role, GetUserNameFromId(GetUserId(), false));
-	collect_uses(statement);
+	record->role = *my_role_name();
+	collect_uses(statement, &record->key);
 	checks = risks & ~(FW_RISK_ASSESSED | FW_TRAITS);
 	if (is_commented(statement))
 		checks |= FW_RISK_COMMENT;
@@ -631,7 +782,7 @@ check_statement(FwKind kind, const uint8 *digest, uint32 risks,
 			record->status = FW_OBSERVED;
 			old = MemoryContextSwitchTo(PortalContext ? PortalContext :
 										CurrentMemoryContext);
-			record->query = pstrdup(fw_normalize(text));
+			record->query = pstrdup(fw_normalize(statement_text(statement)));
 			MemoryContextSwitchTo(old);
 			return;
 		}
@@ -640,7 +791,7 @@ check_statement(FwKind kind, const uint8 *digest, uint32 risks,
 	/* a rejection never gets further, so note it now */
 	if (fw_mode == FW_MODE_ENFORCING || blocking)
 	{
-		record->query = fw_normalize(text);
+		record->query = fw_normalize(statement_text(statement));
 		see(record, FW_PENDING);
 		record->query = NULL;
 	}
@@ -655,6 +806,8 @@ check_statement(FwKind kind, const uint8 *digest, uint32 risks,
 			fw_count_warning();
 		return;
 	}
+
+	text = statement_text(statement);
 
 	/*
 	 * Short of enforcing and of what guard blocks, a statement without a rule
@@ -875,7 +1028,7 @@ check_explained(QueryDesc *queryDesc)
 		return;
 	statement.plan = pstmt;
 	statement.functions = functions;
-	collect_uses(&statement);
+	collect_uses(&statement, &key);
 	checks = unknown_checks(&key, &statement);
 	if (!(checks & guard_mask()))
 		return;

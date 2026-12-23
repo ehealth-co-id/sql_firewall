@@ -668,7 +668,7 @@ flagged '' 'SELECT id FROM guarded'
 flagged '' "SELECT current_setting('work_mem')"
 flagged listed_function 'SELECT pg_sleep(0)'
 flagged listed_function 'SELECT v FROM risky WHERE id = 1 AND pg_sleep(0) IS NULL'
-flagged listed_function "SELECT query_to_xml('SELECT 1', true, true, '')"
+flagged listed_function "SELECT * FROM ts_stat('SELECT ''a''::tsvector')"
 flagged constant_and 'SELECT v FROM risky WHERE id = 1 AND 1 = 1'
 flagged constant_and 'SELECT v FROM risky WHERE id = 1 AND 1 = 0'
 flagged constant_and "SELECT v FROM risky WHERE id = 1 AND substr('ab', 1, 1) = 'a'"
