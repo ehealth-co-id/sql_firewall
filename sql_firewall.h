@@ -194,13 +194,12 @@ typedef struct FwObjectKey
 	NameData	dbname;
 	NameData	rolename;
 	uint32		action;
-	uint8		digest[FW_DIGEST_LEN];	/* of the name */
+	char		name[FW_OBJECT_NAME_LEN];	/* qualified, in UTF-8 */
 } FwObjectKey;
 
 typedef struct FwObject
 {
 	FwObjectKey key;
-	char		name[FW_OBJECT_NAME_LEN];
 } FwObject;
 
 typedef struct FwCountKey
@@ -220,7 +219,6 @@ typedef struct FwColumnKey
 typedef struct FwColumn
 {
 	FwColumnKey key;
-	char		table[FW_OBJECT_NAME_LEN];	/* the object's name */
 } FwColumn;
 
 /* GUC variables */
@@ -270,7 +268,7 @@ extern uint32 fw_store_load(const FwRule *rules, uint64 count);
 extern void fw_store_synced(void);
 extern void fw_object_key(FwObjectKey *key, const FwKey *owner,
 						  FwAction action, const char *name);
-extern bool fw_store_learn_object(const FwObjectKey *key, const char *name);
+extern bool fw_store_learn_object(const FwObjectKey *key);
 extern int	fw_store_unsaved_objects(FwObject *objects, int limit);
 extern void fw_store_saved_objects(const FwObject *objects, int count);
 extern uint32 fw_store_load_objects(const FwObject *objects, uint64 count);

@@ -271,7 +271,6 @@ load_objects(void)
 			if (strcmp(action, fw_action_name(a)) == 0)
 			{
 				fw_object_key(&objects[usable].key, &owner, a, utf8);
-				strlcpy(objects[usable].name, utf8, FW_OBJECT_NAME_LEN);
 				usable++;
 			}
 	}
@@ -498,8 +497,8 @@ save_objects(void)
 		values[0] = NameGetDatum(&object->key.dbname);
 		values[1] = NameGetDatum(&object->key.rolename);
 		values[2] = CStringGetTextDatum(fw_action_name(object->key.action));
-		values[3] = CStringGetTextDatum(pg_any_to_server(object->name,
-														 strlen(object->name),
+		values[3] = CStringGetTextDatum(pg_any_to_server(object->key.name,
+														 strlen(object->key.name),
 														 PG_UTF8));
 		if (SPI_execute_with_args("INSERT INTO sql_firewall.objects "
 								  "(dbname, rolename, action, name) "
@@ -761,8 +760,8 @@ save_columns(void)
 		values[0] = NameGetDatum(&col->key.object.dbname);
 		values[1] = NameGetDatum(&col->key.object.rolename);
 		values[2] = CStringGetTextDatum(fw_action_name(col->key.object.action));
-		values[3] = CStringGetTextDatum(pg_any_to_server(col->table,
-														 strlen(col->table),
+		values[3] = CStringGetTextDatum(pg_any_to_server(col->key.object.name,
+														 strlen(col->key.object.name),
 														 PG_UTF8));
 		values[4] = CStringGetTextDatum(pg_any_to_server(name, strlen(name),
 														 PG_UTF8));

@@ -577,7 +577,7 @@ learn_objects(const Record *record)
 		fw_object_key(&key, &record->key, use->action, use->name);
 		if (learning)
 		{
-			if (!fw_store_learn_object(&key, use->name))
+			if (!fw_store_learn_object(&key))
 			{
 				if (fw_store_full_warning_due())
 					ereport(WARNING,

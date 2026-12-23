@@ -65,7 +65,6 @@ typedef struct ObjectEntry
 	bool		approved;		/* in the table */
 	bool		saved;			/* learned, and already inserted */
 	bool		seen;			/* used by fw_store_load_objects() */
-	char		name[FW_OBJECT_NAME_LEN];
 } ObjectEntry;
 
 typedef struct ColumnEntry
@@ -755,12 +754,13 @@ fw_object_key(FwObjectKey *key, const FwKey *owner, FwAction action,
 	key->dbname = owner->dbname;
 	key->rolename = owner->rolename;
 	key->action = action;
-	fw_sha256(name, strlen(name), key->digest);
+	/* the name itself: hashing it cryptographically costs far more */
+	strlcpy(key->name, name, sizeof(key->name));
 }
 
 /* The caller holds the lock exclusively; NULL if there is no room. */
 static ObjectEntry *
-new_object(const FwObjectKey *key, const char *name)
+new_object(const FwObjectKey *key)
 {
 	ObjectEntry *entry;
 
@@ -768,14 +768,13 @@ new_object(const FwObjectKey *key, const char *name)
 		return NULL;
 	entry = hash_search(fw_objects, key, HASH_ENTER, NULL);
 	entry->approved = entry->saved = entry->seen = false;
-	strlcpy(entry->name, name, sizeof(entry->name));
 	fw->objects++;
 	return entry;
 }
 
 /* Queue an object for saving.  Returns false if there is no room. */
 bool
-fw_store_learn_object(const FwObjectKey *key, const char *name)
+fw_store_learn_object(const FwObjectKey *key)
 {
 	ObjectEntry *entry;
 	bool		known;
@@ -793,7 +792,7 @@ fw_store_learn_object(const FwObjectKey *key, const char *name)
 	entry = hash_search(fw_objects, key, HASH_FIND, NULL);
 	if (!entry)
 	{
-		if (new_object(key, name))
+		if (new_object(key))
 			fw->unsaved_objects++;
 		else
 			room = false;
@@ -823,7 +822,6 @@ fw_store_unsaved_objects(FwObject *objects, int limit)
 		if (entry->approved || entry->saved)
 			continue;
 		objects[n].key = entry->key;
-		strlcpy(objects[n].name, entry->name, sizeof(objects[n].name));
 		if (++n == limit)
 		{
 			hash_seq_term(&seq);
@@ -899,7 +897,7 @@ fw_store_load_objects(const FwObject *objects, uint64 count)
 	{
 		entry = hash_search(fw_objects, &objects[i].key, HASH_FIND, NULL);
 		if (!entry)
-			entry = new_object(&objects[i].key, objects[i].name);
+			entry = new_object(&objects[i].key);
 		if (!entry)
 		{
 			dropped++;
@@ -986,14 +984,9 @@ fw_store_unsaved_columns(FwColumn *columns, int limit)
 	hash_seq_init(&seq, fw_columns);
 	while ((entry = hash_seq_search(&seq)) != NULL)
 	{
-		ObjectEntry *object;
-
 		if (entry->approved || entry->saved)
 			continue;
-		object = hash_search(fw_objects, &entry->key.object, HASH_FIND, NULL);
 		columns[n].key = entry->key;
-		strlcpy(columns[n].table, object ? object->name : "",
-				sizeof(columns[n].table));
 		if (++n == limit)
 		{
 			hash_seq_term(&seq);
