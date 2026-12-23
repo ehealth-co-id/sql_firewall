@@ -216,9 +216,12 @@ extern bool fw_store_see(const FwKey *key, FwStatus status, const char *query,
 						 int encoding, uint32 checks, const char *uses,
 						 int uses_len, const NameData *role);
 extern uint32 fw_store_seen_checks(const FwKey *key);
-extern bool fw_store_object_known(const FwObjectKey *key);
-extern void fw_store_count_check(const char *dbname, const char *rolename,
-								 uint32 check);
+extern void fw_store_objects_known(const FwObjectKey *keys, int count,
+								   bool *known);
+extern void fw_store_count_checks(const char *dbname, const char *rolename,
+								  uint32 checks);
+extern bool fw_store_seen_again(const FwKey *key, FwStatus status,
+								uint32 checks, const NameData *role);
 extern void fw_store_foreach_count(void (*callback) (const FwCountKey *key,
 													 uint64 count, void *arg),
 								   void *arg);

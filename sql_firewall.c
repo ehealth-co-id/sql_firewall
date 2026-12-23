@@ -311,15 +311,24 @@ unknown_checks(const FwKey *key, const Statement *statement)
 	uint32		checks = 0;
 	ListCell   *lc;
 
-	foreach(lc, statement->uses)
+	if (statement->uses)
 	{
-		const FwUse *use = lfirst(lc);
-		FwObjectKey object;
+		int			count = list_length(statement->uses);
+		FwObjectKey *keys = palloc(count * sizeof(FwObjectKey));
+		bool	   *known = palloc(count * sizeof(bool));
+		int			i = 0;
 
-		fw_object_key(&object, key, use->action, use->name);
-		if (!fw_store_object_known(&object))
-			checks |= use->action == FW_USE_FUNCTION ?
-				FW_RISK_UNKNOWN_FUNCTION : FW_RISK_UNKNOWN_TABLE;
+		foreach(lc, statement->uses)
+		{
+			const FwUse *use = lfirst(lc);
+
+			fw_object_key(&keys[i++], key, use->action, use->name);
+		}
+		fw_store_objects_known(keys, count, known);
+		for (i = 0; i < count; i++)
+			if (!known[i])
+				checks |= keys[i].action == FW_USE_FUNCTION ?
+					FW_RISK_UNKNOWN_FUNCTION : FW_RISK_UNKNOWN_TABLE;
 	}
 	if (statement->utility && needs_knowing(statement->utility))
 		checks |= FW_RISK_UNKNOWN_UTILITY;
@@ -332,12 +341,8 @@ count_checks(const char *rolename, uint32 checks)
 {
 	const char *dbname = get_database_name(MyDatabaseId);
 
-	if (dbname == NULL)
-		return;
-	fw_store_count_check(dbname, rolename, 0);
-	for (uint32 check = 1; check <= FW_RISK_LAST; check <<= 1)
-		if (checks & check & ~(FW_RISK_ASSESSED | FW_TRAITS))
-			fw_store_count_check(dbname, rolename, check);
+	if (dbname)
+		fw_store_count_checks(dbname, rolename, checks);
 }
 
 /*
@@ -432,6 +437,16 @@ check_statement(FwKind kind, const uint8 *digest, uint32 risks,
 		see(record, FW_PENDING);
 		record->query = NULL;
 	}
+	/* mostly it has been seen, and then there is nothing to report or note */
+	if (check != FW_IS_REFUSED && fw_mode == FW_MODE_PERMISSIVE &&
+		fw_store_seen_again(&record->key, FW_OBSERVED, record->risks,
+							&record->role))
+	{
+		if (checks != 0)
+			fw_count_warning();
+		return;
+	}
+
 	/*
 	 * When not enforcing, an ordinary statement without a rule passes quietly,
 	 * and what a check finds is reported once for each statement.

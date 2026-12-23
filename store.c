@@ -394,6 +394,30 @@ evict_seen(void)
 }
 
 /*
+ * For a statement seen before: if noting it again would change nothing but the
+ * count of its calls, count this one and return true.
+ */
+bool
+fw_store_seen_again(const FwKey *key, FwStatus status, uint32 checks,
+					const NameData *role)
+{
+	int32		day = (int32) (GetCurrentTimestamp() / USECS_PER_DAY);
+	FwSeen	   *seen;
+	bool		again = false;
+
+	LWLockAcquire(fw->lock, LW_SHARED);
+	seen = hash_search(fw_seen, key, HASH_FIND, NULL);
+	if (seen && !is_news(seen, status, day, checks, role))
+	{
+		pg_atomic_fetch_add_u64(&seen->calls, 1);
+		again = true;
+	}
+	LWLockRelease(fw->lock);
+
+	return again;
+}
+
+/*
  * Note a statement that ran without a rule, or was rejected.  Returns true if
  * it was not in shared memory yet.
  */
@@ -798,16 +822,14 @@ fw_store_saved_objects(const FwObject *objects, int count)
 	LWLockRelease(fw->lock);
 }
 
-bool
-fw_store_object_known(const FwObjectKey *key)
+/* Which of these are known? */
+void
+fw_store_objects_known(const FwObjectKey *keys, int count, bool *known)
 {
-	bool		known;
-
 	LWLockAcquire(fw->lock, LW_SHARED);
-	known = hash_search(fw_objects, key, HASH_FIND, NULL) != NULL;
+	for (int i = 0; i < count; i++)
+		known[i] = hash_search(fw_objects, &keys[i], HASH_FIND, NULL) != NULL;
 	LWLockRelease(fw->lock);
-
-	return known;
 }
 
 static void
@@ -885,40 +907,69 @@ fw_store_synced(void)
 
 /* ---------------- counts per check ---------------- */
 
+static void
+count_key(FwCountKey *key, const char *dbname, const char *rolename,
+		  uint32 check)
+{
+	memset(key, 0, sizeof(*key));
+	strlcpy(NameStr(key->dbname), dbname, NAMEDATALEN);
+	strlcpy(NameStr(key->rolename), rolename, NAMEDATALEN);
+	key->check = check;
+}
+
+/* The caller holds the lock exclusively. */
+static void
+add_count(FwCountKey *key)
+{
+	CountEntry *entry;
+	bool		found;
+
+	if (hash_search(fw_counts, key, HASH_FIND, NULL) == NULL &&
+		hash_get_num_entries(fw_counts) >= FW_MAX_COUNTS)
+	{
+		memset(&key->dbname, 0, sizeof(key->dbname));
+		memset(&key->rolename, 0, sizeof(key->rolename));
+	}
+	entry = hash_search(fw_counts, key, HASH_ENTER, &found);
+	if (!found)
+		pg_atomic_init_u64(&entry->count, 0);
+	pg_atomic_fetch_add_u64(&entry->count, 1);
+}
+
+/* Count a statement without a rule, as check 0, and each check in checks. */
 void
-fw_store_count_check(const char *dbname, const char *rolename, uint32 check)
+fw_store_count_checks(const char *dbname, const char *rolename, uint32 checks)
 {
 	FwCountKey	key;
-	CountEntry *entry;
+	uint32		missing = 0;	/* bit i: check i has no entry yet */
+	uint32		check = 0;
 
-	memset(&key, 0, sizeof(key));
-	strlcpy(NameStr(key.dbname), dbname, NAMEDATALEN);
-	strlcpy(NameStr(key.rolename), rolename, NAMEDATALEN);
-	key.check = check;
-
+	count_key(&key, dbname, rolename, 0);
 	LWLockAcquire(fw->lock, LW_SHARED);
-	entry = hash_search(fw_counts, &key, HASH_FIND, NULL);
-	if (entry)
-		pg_atomic_fetch_add_u64(&entry->count, 1);
+	for (int i = 0; check <= FW_RISK_LAST; i++, check = 1 << (i - 1))
+	{
+		CountEntry *entry;
+
+		if (check != 0 && !(checks & check))
+			continue;
+		key.check = check;
+		entry = hash_search(fw_counts, &key, HASH_FIND, NULL);
+		if (entry)
+			pg_atomic_fetch_add_u64(&entry->count, 1);
+		else
+			missing |= 1 << i;
+	}
 	LWLockRelease(fw->lock);
-	if (entry)
+	if (!missing)
 		return;
 
 	LWLockAcquire(fw->lock, LW_EXCLUSIVE);
-	if (hash_search(fw_counts, &key, HASH_FIND, NULL) == NULL &&
-		hash_get_num_entries(fw_counts) >= FW_MAX_COUNTS)
-	{
-		memset(&key.dbname, 0, sizeof(key.dbname));
-		memset(&key.rolename, 0, sizeof(key.rolename));
-	}
-	{
-		bool		found;
-
-		entry = hash_search(fw_counts, &key, HASH_ENTER, &found);
-		if (!found)
-			pg_atomic_init_u64(&entry->count, 0);
-		pg_atomic_fetch_add_u64(&entry->count, 1);
-	}
+	for (int i = 0; missing >> i; i++)
+		if (missing & (1 << i))
+		{
+			count_key(&key, dbname, rolename, i == 0 ? 0 : 1 << (i - 1));
+			add_count(&key);
+		}
 	LWLockRelease(fw->lock);
 }
 

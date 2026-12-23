@@ -98,6 +98,10 @@ fw_has_comment(const char *source, int location, int len)
 	bool		found = false;
 	bool		stopped = false;
 
+	/* mostly there is nothing that could start one, and no need to scan */
+	if (!strstr(start, "--") && !strstr(start, "/*"))
+		return false;
+
 	scanner = scanner_init(start, &extra, &ScanKeywords, ScanKeywordTokens);
 #if PG_VERSION_NUM < 190000
 	extra.escape_string_warning = false;
