@@ -336,7 +336,7 @@ count_checks(const char *rolename, uint32 checks)
 		return;
 	fw_store_count_check(dbname, rolename, 0);
 	for (uint32 check = 1; check <= FW_RISK_LAST; check <<= 1)
-		if (checks & check & ~FW_RISK_ASSESSED)
+		if (checks & check & ~(FW_RISK_ASSESSED | FW_TRAITS))
 			fw_store_count_check(dbname, rolename, check);
 }
 
@@ -411,13 +411,13 @@ check_statement(FwKind kind, const uint8 *digest, uint32 risks,
 
 	namestrcpy(&record->role, GetUserNameFromId(GetUserId(), false));
 	collect_uses(statement);
-	checks = risks & ~FW_RISK_ASSESSED;
+	checks = risks & ~(FW_RISK_ASSESSED | FW_TRAITS);
 	if (is_commented(statement))
 		checks |= FW_RISK_COMMENT;
 	/* while learning everything is new */
 	if (fw_mode != FW_MODE_LEARNING)
 		checks |= unknown_checks(&record->key, statement);
-	record->risks = checks;
+	record->risks = checks | (risks & FW_TRAITS);
 	count_checks(NameStr(record->role), checks);
 	record->uses = statement->uses;
 	record->status = fw_mode == FW_MODE_LEARNING ? FW_LEARNED : FW_OBSERVED;

@@ -60,6 +60,15 @@ typedef enum FwMode
 #define FW_RISK_UNKNOWN_UTILITY		0x200
 #define FW_RISK_LAST				FW_RISK_UNKNOWN_UTILITY
 
+/*
+ * What a statement does that keeps it from being listed for approval.  Not
+ * checks: they are carried and stored with them, but never reported.
+ */
+#define FW_TRAIT_LOCKS				0x400	/* FOR UPDATE, FOR SHARE */
+#define FW_TRAIT_WRITING_CTE		0x800
+#define FW_TRAIT_VOLATILE			0x1000	/* calls a volatile function */
+#define FW_TRAITS					0x1C00
+
 /* counted apart, per database, role and check; 0 is a statement without rule */
 #define FW_MAX_COUNTS	1000
 
@@ -278,5 +287,6 @@ extern bool fw_plan_fetch(const PlannedStmt *pstmt, uint8 *digest,
 /* risk.c */
 extern uint32 fw_assess_query(const Query *query, List **functions);
 extern char *fw_risk_list(uint32 risks);
+extern char *fw_trait_list(uint32 risks);
 
 #endif							/* SQL_FIREWALL_H */

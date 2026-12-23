@@ -44,6 +44,18 @@ static const struct
 	{FW_RISK_UNKNOWN_UTILITY, "unknown_utility"},
 };
 
+static const struct
+{
+	uint32		flag;
+	const char *name;
+}			trait_names[] =
+
+{
+	{FW_TRAIT_LOCKS, "locks"},
+	{FW_TRAIT_WRITING_CTE, "writing_cte"},
+	{FW_TRAIT_VOLATILE, "volatile_function"},
+};
+
 /*
  * Functions that delay, run SQL given as text, or reach outside the database's
  * tables.  Matched by name in any schema.  This list only flags; unlike
@@ -167,6 +179,11 @@ assess_query(const Query *query, bool recursive_cte, Assessment *found)
 	const SetOperationStmt *setop = (const SetOperationStmt *) query->setOperations;
 	ListCell   *lc;
 
+	if (query->rowMarks != NIL)
+		found->risks |= FW_TRAIT_LOCKS;
+	if (query->hasModifyingCTE)
+		found->risks |= FW_TRAIT_WRITING_CTE;
+
 	if ((query->commandType == CMD_UPDATE || query->commandType == CMD_DELETE) &&
 		query->resultRelation > 0)
 	{
@@ -234,6 +251,8 @@ note_function(Oid funcid, void *context)
 {
 	Assessment *found = context;
 
+	if (func_volatile(funcid) == PROVOLATILE_VOLATILE)
+		found->risks |= FW_TRAIT_VOLATILE;
 	if (is_listed(funcid))
 		found->risks |= FW_RISK_LISTED_FUNCTION;
 	else if (get_func_namespace(funcid) == PG_CATALOG_NAMESPACE &&
@@ -325,5 +344,19 @@ fw_risk_list(uint32 risks)
 		if (risks & risk_names[i].flag)
 			appendStringInfo(&out, "%s%s", out.len ? ", " : "",
 							 risk_names[i].name);
+	return out.len ? out.data : NULL;
+}
+
+/* The names of the traits, like fw_risk_list(). */
+char *
+fw_trait_list(uint32 risks)
+{
+	StringInfoData out;
+
+	initStringInfo(&out);
+	for (int i = 0; i < lengthof(trait_names); i++)
+		if (risks & trait_names[i].flag)
+			appendStringInfo(&out, "%s%s", out.len ? ", " : "",
+							 trait_names[i].name);
 	return out.len ? out.data : NULL;
 }

@@ -823,6 +823,14 @@ equals 'ddl: a rule set waits for a person' "$(row "concat_ws(' ', status, dbnam
 ddl2='CREATE TEMP TABLE d2 (id int)'
 sql -U app -c "$ddl2" >/dev/null
 equals 'ddl: a role of its own learns it' "$(row status "$ddl2")" approved
+# What keeps a statement from being listed for approval is noted with it.
+mode permissive
+sql -U app -c 'SELECT v FROM calm FOR UPDATE' -c 'SELECT random() FROM calm' \
+	-c 'WITH d AS (DELETE FROM calm WHERE v IS NULL RETURNING id) SELECT id FROM d' >/dev/null
+equals 'traits: locking' "$(row traits 'SELECT v FROM calm FOR UPDATE')" '{locks}'
+equals 'traits: volatile function' "$(row traits 'SELECT random() FROM calm')" '{volatile_function}'
+equals 'traits: writing CTE' "$(row traits 'WITH d AS (DELETE FROM calm WHERE v IS NULL RETURNING id) SELECT id FROM d')" '{writing_cte}'
+equals 'traits: none' "$(row traits 'SELECT id FROM calm')" '{}'
 # What a statement uses may be too long to keep whole.
 mode disabled
 long=a_table_with_a_name_long_enough_to_fill_the_room

@@ -20,6 +20,7 @@ CREATE TABLE sql_firewall.statements (
     status text NOT NULL
         CHECK (status IN ('approved', 'observed', 'pending', 'refused')),
     checks text[] NOT NULL DEFAULT '{}',    -- that fired
+    traits text[] NOT NULL DEFAULT '{}',    -- against listing for approval
     uses text[] NOT NULL DEFAULT '{}',      -- 'action name', see objects
     uses_complete boolean NOT NULL DEFAULT true,    -- false if cut short
     roles name[] NOT NULL DEFAULT '{}',     -- some that ran it, at most 3

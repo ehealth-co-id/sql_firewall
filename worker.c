@@ -49,7 +49,8 @@ PGDLLEXPORT void fw_loader_main(Datum arg);
 PGDLLEXPORT void fw_saver_main(Datum arg);
 PG_FUNCTION_INFO_V1(sql_firewall_rules_changed);
 
-static bool reload = true;
+static bool reload_rules = true;
+static bool reload_objects = true;
 static Oid	rules_oid = InvalidOid;
 static Oid	objects_oid = InvalidOid;
 
@@ -70,8 +71,10 @@ sql_firewall_rules_changed(PG_FUNCTION_ARGS)
 static void
 invalidated(Datum arg, Oid relid)
 {
-	if (relid == InvalidOid || relid == rules_oid || relid == objects_oid)
-		reload = true;
+	if (relid == InvalidOid || relid == rules_oid)
+		reload_rules = true;
+	if (relid == InvalidOid || relid == objects_oid)
+		reload_objects = true;
 }
 
 static void
@@ -296,10 +299,14 @@ fw_loader_main(Datum arg)
 
 		begin();
 		there = table_exists();
-		if (there && reload)
+		if (there && reload_rules)
 		{
-			reload = false;
+			reload_rules = false;
 			load();
+		}
+		if (there && reload_objects)
+		{
+			reload_objects = false;
 			load_objects();
 		}
 		end();
@@ -309,7 +316,7 @@ fw_loader_main(Datum arg)
 			fw_store_synced();
 		else
 		{
-			reload = true;
+			reload_rules = reload_objects = true;
 			if (!complained)
 				ereport(LOG,
 						(errmsg("sql_firewall has no rule table in database \"%s\"",
@@ -325,8 +332,8 @@ fw_loader_main(Datum arg)
 static bool
 save_batch(void)
 {
-	Oid			types[9] = {NAMEOID, NAMEOID, INT4OID, BYTEAOID, INT4OID,
-	INT4OID, INT4OID, BYTEAOID, TEXTOID};
+	Oid			types[10] = {NAMEOID, NAMEOID, INT4OID, BYTEAOID, INT4OID,
+	INT4OID, INT4OID, BYTEAOID, TEXTOID, TEXTOID};
 	FwRule	   *rules;
 	MemoryContext old = CurrentMemoryContext;
 	int			count = 0;
@@ -347,8 +354,9 @@ save_batch(void)
 		bytea	   *digest = palloc(VARHDRSZ + FW_DIGEST_LEN);
 		bytea	   *query = palloc(VARHDRSZ + rule->query_len);
 		char	   *checks = fw_risk_list(rule->checks);
-		Datum		values[9];
-		char		nulls[10] = "         ";
+		char	   *traits = fw_trait_list(rule->checks);
+		Datum		values[10];
+		char		nulls[11] = "          ";
 
 		SET_VARSIZE(digest, VARHDRSZ + FW_DIGEST_LEN);
 		memcpy(VARDATA(digest), rule->key.digest, FW_DIGEST_LEN);
@@ -366,21 +374,27 @@ save_batch(void)
 			values[8] = CStringGetTextDatum(checks);
 		else
 			nulls[8] = 'n';
+		if (traits)
+			values[9] = CStringGetTextDatum(traits);
+		else
+			nulls[9] = 'n';
 		/* what was only observed or rejected is learned; refused stays */
 		if (SPI_execute_with_args("INSERT INTO sql_firewall.statements AS s "
 								  "(dbname, rolename, kind, digest, "
 								  "fingerprint_version, pg_version, encoding, "
-								  "query, status, approved_at, checks) "
+								  "query, status, approved_at, checks, traits) "
 								  "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, "
 								  "'approved', now(), "
-								  "coalesce(string_to_array($9, ', '), '{}')) "
+								  "coalesce(string_to_array($9, ', '), '{}'), "
+								  "coalesce(string_to_array($10, ', '), '{}')) "
 								  "ON CONFLICT (dbname, rolename, kind, digest, "
 								  "fingerprint_version, pg_version) DO UPDATE "
 								  "SET status = 'approved', approved_at = now(), "
+								  "traits = excluded.traits, "
 								  "checks = ARRAY(SELECT DISTINCT c FROM "
 								  "unnest(s.checks || excluded.checks) c ORDER BY c) "
 								  "WHERE s.status IN ('observed', 'pending')",
-								  9, types, values, nulls, false, 0) != SPI_OK_INSERT)
+								  10, types, values, nulls, false, 0) != SPI_OK_INSERT)
 			elog(ERROR, "sql_firewall could not save a learned rule");
 	}
 	/* the copies live in the transaction's memory: note them before it ends */
@@ -483,9 +497,9 @@ fw_uses_array(const char *uses, bool *complete)
 static int
 save_seen(void)
 {
-	Oid			types[13] = {NAMEOID, NAMEOID, INT4OID, BYTEAOID, INT4OID,
+	Oid			types[14] = {NAMEOID, NAMEOID, INT4OID, BYTEAOID, INT4OID,
 		INT4OID, INT4OID, BYTEAOID, TEXTOID, TEXTOID, TEXTARRAYOID, NAMEARRAYOID,
-	BOOLOID};
+	BOOLOID, TEXTOID};
 	FwSeen	  **copies = NULL;
 	MemoryContext old = CurrentMemoryContext;
 	int			count = 0;
@@ -507,8 +521,9 @@ save_seen(void)
 		bytea	   *digest = palloc(VARHDRSZ + FW_DIGEST_LEN);
 		bytea	   *query = palloc(VARHDRSZ + len);
 		char	   *checks = fw_risk_list(seen->checks);
-		Datum		values[13];
-		char		nulls[14] = "             ";
+		char	   *traits = fw_trait_list(seen->checks);
+		Datum		values[14];
+		char		nulls[15] = "              ";
 		bool		complete;
 
 		SET_VARSIZE(digest, VARHDRSZ + FW_DIGEST_LEN);
@@ -532,13 +547,18 @@ save_seen(void)
 		values[10] = fw_uses_array(FW_SEEN_USES(seen), &complete);
 		values[11] = names(seen->roles, seen->nroles);
 		values[12] = BoolGetDatum(complete);
+		if (traits)
+			values[13] = CStringGetTextDatum(traits);
+		else
+			nulls[13] = 'n';
 		if (SPI_execute_with_args("INSERT INTO sql_firewall.statements AS s "
 								  "(dbname, rolename, kind, digest, "
 								  "fingerprint_version, pg_version, encoding, "
-								  "query, status, checks, uses, roles, uses_complete) "
+								  "query, status, checks, uses, roles, uses_complete, traits) "
 								  "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, "
 								  "coalesce(string_to_array($10, ', '), '{}'), "
-								  "$11, $12, $13) "
+								  "$11, $12, $13, "
+								  "coalesce(string_to_array($14, ', '), '{}')) "
 								  "ON CONFLICT (dbname, rolename, kind, digest, "
 								  "fingerprint_version, pg_version) DO UPDATE SET "
 								  "status = CASE WHEN excluded.status = 'pending' "
@@ -558,7 +578,7 @@ save_seen(void)
 								  "OR NOT excluded.checks <@ s.checks "
 								  "OR (cardinality(s.roles) < 3 AND NOT excluded.roles <@ s.roles) "
 								  "OR s.uses <> excluded.uses)",
-								  13, types, values, nulls, false, 0) != SPI_OK_INSERT)
+								  14, types, values, nulls, false, 0) != SPI_OK_INSERT)
 			elog(ERROR, "sql_firewall could not save a statement");
 	}
 	/* the copies live in the transaction's memory: note them before it ends */

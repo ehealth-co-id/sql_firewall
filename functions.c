@@ -256,10 +256,10 @@ sql_firewall_approve(PG_FUNCTION_ARGS)
 
 	for (key.kind = FW_KIND_QUERY; key.kind <= FW_KIND_UTILITY; key.kind++)
 	{
-		Oid			types[11] = {NAMEOID, NAMEOID, INT4OID, BYTEAOID, INT4OID,
-		INT4OID, INT4OID, BYTEAOID, TEXTOID, TEXTARRAYOID, BOOLOID};
-		Datum		values[11];
-		char		nulls[12] = "           ";
+		Oid			types[12] = {NAMEOID, NAMEOID, INT4OID, BYTEAOID, INT4OID,
+		INT4OID, INT4OID, BYTEAOID, TEXTOID, TEXTARRAYOID, BOOLOID, TEXTOID};
+		Datum		values[12];
+		char		nulls[13] = "            ";
 		char	   *query;
 		int			encoding;
 		uint32		checks;
@@ -292,6 +292,7 @@ sql_firewall_approve(PG_FUNCTION_ARGS)
 		if (here)
 		{
 			char	   *names = fw_risk_list(checks);
+			char	   *traits = fw_trait_list(checks);
 			bool		complete;
 
 			values[6] = Int32GetDatum(encoding);
@@ -302,20 +303,25 @@ sql_firewall_approve(PG_FUNCTION_ARGS)
 				nulls[8] = 'n';
 			values[9] = fw_uses_array(uses, &complete);
 			values[10] = BoolGetDatum(complete);
+			if (traits)
+				values[11] = CStringGetTextDatum(traits);
+			else
+				nulls[11] = 'n';
 			if (run_with_nulls("INSERT INTO sql_firewall.statements AS s "
 							   "(dbname, rolename, kind, digest, "
 							   "fingerprint_version, pg_version, encoding, "
 							   "query, status, checks, uses, approved_by, approved_at, "
-							   "uses_complete) "
+							   "uses_complete, traits) "
 							   "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'approved', "
 							   "coalesce(pg_catalog.string_to_array($9, ', '), '{}'), "
-							   "$10, current_user, pg_catalog.now(), $11) "
+							   "$10, current_user, pg_catalog.now(), $11, "
+							   "coalesce(pg_catalog.string_to_array($12, ', '), '{}')) "
 							   "ON CONFLICT (dbname, rolename, kind, digest, "
 							   "fingerprint_version, pg_version) DO UPDATE SET "
 							   "status = 'approved', approved_by = current_user, "
 							   "approved_at = pg_catalog.now() "
 							   "WHERE s.status <> 'approved'",
-							   11, types, values, nulls) > 0)
+							   12, types, values, nulls) > 0)
 				approved = true;
 		}
 		else if (run("UPDATE sql_firewall.statements SET status = 'approved', "
