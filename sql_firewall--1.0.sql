@@ -222,11 +222,18 @@ CREATE VIEW sql_firewall.sql_firewall_settings AS
        LATERAL unnest(s.setconfig) AS c(setting)
   WHERE c.setting LIKE 'sql_firewall.%';
 
+-- Query text for the views.  Bytes that can't be converted are shown as \xNN, so
+-- that one statement can't make a view fail.
+CREATE FUNCTION sql_firewall_text(query bytea, encoding int)
+RETURNS text
+AS 'MODULE_PATHNAME'
+LANGUAGE C STRICT STABLE;
+
 -- Observed reads that a person may approve: seen on 3 days, nothing fired, and
 -- nothing about them asks for a closer look.  In a rule set 3 roles must have
 -- run them.  Days and roles are weak evidence against an attacker.
 CREATE VIEW sql_firewall.candidates AS
-  SELECT dbname, rolename, digest, convert_from(query, pg_encoding_to_char(encoding)) AS query,
+  SELECT dbname, rolename, digest, sql_firewall_text(query, encoding) AS query,
          days, roles, uses, first_seen, last_seen
   FROM sql_firewall.statements
   WHERE status = 'observed' AND kind = 0 AND days >= 3
@@ -243,7 +250,7 @@ CREATE VIEW sql_firewall.review AS
   WITH waiting AS (
     SELECT dbname, rolename, 'pending' AS status, digest, uses, checks, roles,
            first_seen, last_seen,
-           convert_from(query, pg_encoding_to_char(encoding)) AS query
+           sql_firewall_text(query, encoding) AS query
     FROM sql_firewall.statements
     WHERE status = 'pending'
       AND pg_version = current_setting('server_version_num')::int / 10000
@@ -255,7 +262,7 @@ CREATE VIEW sql_firewall.review AS
     -- what ran although a check fired: in permissive, what guard would block
     SELECT dbname, rolename, 'observed', digest, uses, checks, roles,
            first_seen, last_seen,
-           convert_from(query, pg_encoding_to_char(encoding))
+           sql_firewall_text(query, encoding)
     FROM sql_firewall.statements
     WHERE status = 'observed' AND checks <> '{}'
       AND pg_version = current_setting('server_version_num')::int / 10000)
@@ -300,7 +307,7 @@ REVOKE ALL ON FUNCTION sql_firewall_templates() FROM PUBLIC;
 -- same base were seen, which tells whether a confirmed template is used.
 CREATE VIEW sql_firewall.templates AS
   SELECT t.*,
-         (SELECT convert_from(s.query, pg_encoding_to_char(s.encoding))
+         (SELECT sql_firewall_text(s.query, s.encoding)
           FROM sql_firewall.statements s
           WHERE s.dbname = t.dbname AND s.rolename = t.rolename
             AND s.base = t.base AND s.status = 'approved' LIMIT 1) AS example,

@@ -315,6 +315,9 @@ extern char *fw_rule_set;
 /* set while the firewall runs statements of its own, which it doesn't check */
 extern bool fw_internal;
 
+/* facts.c; see also below */
+extern char *fw_convert(const char *text, int len, int from, int to);
+
 /* store.c */
 extern void fw_store_shmem_request(void);
 extern void fw_store_shmem_startup(void);

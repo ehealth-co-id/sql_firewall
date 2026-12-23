@@ -46,6 +46,7 @@ PG_FUNCTION_INFO_V1(sql_firewall_recent);
 PG_FUNCTION_INFO_V1(sql_firewall_status);
 PG_FUNCTION_INFO_V1(sql_firewall_templates);
 PG_FUNCTION_INFO_V1(sql_firewall_approve_parent);
+PG_FUNCTION_INFO_V1(sql_firewall_text);
 
 typedef struct RulesState
 {
@@ -108,13 +109,28 @@ put_rule(const FwKey *key, FwStatus status, const char *query, int encoding,
 	else if (!visible)
 		values[5] = CStringGetTextDatum("<insufficient privilege>");
 	else
-		values[5] = CStringGetTextDatum(pg_any_to_server(query, strlen(query),
-														 encoding));
+		values[5] = CStringGetTextDatum(fw_convert(query, strlen(query), encoding,
+												   GetDatabaseEncoding()));
 
 	values[6] = Int64GetDatum((int64) calls);
 
 	tuplestore_putvalues(state->rsinfo->setResult, state->rsinfo->setDesc,
 						 values, nulls);
+}
+
+/* Like convert_from(), but shows what can't be converted instead of failing. */
+Datum
+sql_firewall_text(PG_FUNCTION_ARGS)
+{
+	bytea	   *query = PG_GETARG_BYTEA_PP(0);
+	int			encoding = PG_GETARG_INT32(1);
+
+	if (!PG_VALID_BE_ENCODING(encoding))
+		encoding = PG_SQL_ASCII;
+	PG_RETURN_TEXT_P(cstring_to_text(fw_convert(VARDATA_ANY(query),
+												VARSIZE_ANY_EXHDR(query),
+												encoding,
+												GetDatabaseEncoding())));
 }
 
 static void
@@ -175,9 +191,8 @@ sql_firewall_recent(PG_FUNCTION_ARGS)
 			values[6] = CStringGetTextDatum(checks);
 		else
 			nulls[6] = true;
-		values[7] = CStringGetTextDatum(pg_any_to_server(r->query,
-														 strlen(r->query),
-														 r->encoding));
+		values[7] = CStringGetTextDatum(fw_convert(r->query, strlen(r->query), r->encoding,
+												   GetDatabaseEncoding()));
 		values[8] = PointerGetDatum(digest);
 		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values,
 							 nulls);

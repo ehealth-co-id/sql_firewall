@@ -279,6 +279,21 @@ mode enforcing
 if printf 'SELECT 1 AS "caf\351";\n' | PGCLIENTENCODING=LATIN1 psql -X -q -At -U app -d latin -v ON_ERROR_STOP=1 >/dev/null 2>&1
 then ok 'LATIN1: allowed'; else not_ok 'LATIN1: allowed' 'blocked'; fi
 
+# Bytes that are no UTF8 stop neither the statement nor the views.
+mode disabled
+sql -c "CREATE DATABASE bytes ENCODING 'SQL_ASCII' TEMPLATE template0 LOCALE 'C'" >/dev/null
+printf 'CREATE TABLE "t\351\377" (a int); GRANT ALL ON "t\351\377" TO app;\n' | psql -X -q -d bytes
+mode learning
+equals 'SQL_ASCII: learning blocks nothing' "$(printf 'SELECT count(*) FROM "t\351\377";\n' | psql -X -q -At -U app -d bytes 2>&1)" 0
+mode enforcing
+printf 'SELECT a FROM "t\351\377" /* c */;\n' | psql -X -q -At -U app -d bytes >/dev/null 2>&1
+mode disabled
+equals 'SQL_ASCII: table known' "$(sql -c "SELECT count(*) FROM sql_firewall.objects WHERE dbname = 'bytes' AND name LIKE '%t\\\\xe9\\\\xff%'")" 1
+for view in sql_firewall_statements sql_firewall_recent review; do
+	equals "SQL_ASCII: shown in $view" "$(sql -c "SELECT count(*) > 0 FROM sql_firewall.$view v WHERE dbname = 'bytes' AND strpos(v::text, 'xe9') > 0")" t
+done
+mode enforcing
+
 # A writer that holds the table delays learning, and nothing else.
 mode learning
 (echo 'BEGIN; LOCK sql_firewall.statements IN EXCLUSIVE MODE;'; sleep 14; echo 'COMMIT;') |
@@ -1127,6 +1142,21 @@ equals 'emergency_off: overrides the role, then ends' \
 out=$(sql -c 'ALTER ROLE strict SET sql_firewall.emergency_off = on')
 case $out in *'cannot be changed now'*) ok 'emergency_off: not per role' ;; *) not_ok 'emergency_off: not per role' "$out" ;; esac
 rm -f "$PGDATA/off.sql"
+
+# A rules database that can't represent a name: the saver goes on.
+sql -c "CREATE DATABASE latinrules ENCODING 'LATIN1' TEMPLATE template0 LOCALE 'C'" -c 'CREATE TABLE "日" (a int)' >/dev/null
+sql -d latinrules -c 'CREATE EXTENSION sql_firewall' >/dev/null
+echo "sql_firewall.database = 'latinrules'" >>"$PGDATA/postgresql.conf"
+restart
+PGOPTIONS='-c sql_firewall.firewall=learning' psql -X -q -c 'SELECT a FROM "日"' >/dev/null
+for _ in $(seq 1 50); do
+	saved=$(sql -d latinrules -c "SELECT count(*) FROM sql_firewall.objects WHERE strpos(name, 'xe6') > 0 AND columns = '{a}'")
+	[ "$saved" = 1 ] && break
+	sleep 0.2
+done
+equals 'LATIN1 rules database: unknown characters are saved' "$saved" 1
+equals 'LATIN1 rules database: shown' "$(sql -d latinrules -c "SELECT count(*) FROM sql_firewall.sql_firewall_statements WHERE strpos(query, 'xe6') > 0")" 1
+sed -i '/^sql_firewall.database = /d' "$PGDATA/postgresql.conf"
 
 pg_ctl stop -s -m fast
 

@@ -24,6 +24,58 @@
 
 #include "sql_firewall.h"
 
+/*
+ * Convert text between encodings without ever failing: a name or a statement
+ * that doesn't fit must not stop a worker, a view or the statement itself.
+ * Text that can't be converted keeps its ASCII, with other bytes as \xNN.
+ */
+char *
+fw_convert(const char *text, int len, int from, int to)
+{
+	StringInfoData out;
+	bool		ascii = true;
+
+	for (int i = 0; ascii && i < len; i++)
+		ascii = !IS_HIGHBIT_SET(text[i]);
+	/* SQL_ASCII takes any bytes */
+	if (ascii || to == PG_SQL_ASCII)
+		return pnstrdup(text, len);
+
+	if (from == to || from == PG_SQL_ASCII)
+	{
+		if (pg_encoding_verifymbstr(to, text, len) == len)
+			return pnstrdup(text, len);
+	}
+	else
+	{
+		Oid			proc = FindDefaultConversionProc(from, to);
+
+		if (OidIsValid(proc))
+		{
+			Size		size = (Size) len * MAX_CONVERSION_GROWTH + 1;
+			char	   *result = palloc(size);
+
+			if (pg_do_encoding_conversion_buf(proc, from, to,
+											  (unsigned char *) text, len,
+											  (unsigned char *) result,
+											  (int) size, true) == len)
+				return result;
+			pfree(result);
+		}
+	}
+
+	/* every byte of a multibyte character has its high bit set */
+	initStringInfo(&out);
+	for (int i = 0; i < len; i++)
+	{
+		if (IS_HIGHBIT_SET(text[i]))
+			appendStringInfo(&out, "\\x%02x", (unsigned char) text[i]);
+		else
+			appendStringInfoChar(&out, text[i]);
+	}
+	return out.data;
+}
+
 /* The name of a function or relation, qualified and quoted; NULL if dropped. */
 static const char *
 object_name(Oid nsp, const char *name)
@@ -40,7 +92,7 @@ add_use(List **uses, FwAction action, const char *name)
 {
 	FwUse	   *use;
 	ListCell   *lc;
-	char	   *utf8 = pg_server_to_any(name, strlen(name), PG_UTF8);
+	char	   *utf8 = fw_convert(name, strlen(name), GetDatabaseEncoding(), PG_UTF8);
 
 	/* too long to keep, which only names of many non-ASCII bytes are */
 	if (strlen(utf8) >= FW_OBJECT_NAME_LEN)
@@ -82,7 +134,7 @@ add_columns(List **uses, FwAction action, const char *table, Oid relid,
 
 		if (name == NULL)
 			continue;
-		utf8 = pg_server_to_any(name, strlen(name), PG_UTF8);
+		utf8 = fw_convert(name, strlen(name), GetDatabaseEncoding(), PG_UTF8);
 		if (strlen(utf8) >= NAMEDATALEN)
 			continue;
 		foreach(lc, use->columns)
@@ -193,8 +245,8 @@ fw_uses_text(const List *uses)
 
 		appendStringInfo(&out, "%s%s %s", out.len ? ", " : "",
 						 fw_action_name(use->action),
-						 pg_any_to_server(use->name, strlen(use->name),
-										  PG_UTF8));
+						 fw_convert(use->name, strlen(use->name), PG_UTF8,
+									GetDatabaseEncoding()));
 	}
 	return out.data;
 }

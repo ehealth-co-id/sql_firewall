@@ -151,6 +151,13 @@ nap(void)
 	}
 }
 
+/* A name kept in UTF-8, for the rules database. */
+static char *
+from_utf8(const char *name)
+{
+	return fw_convert(name, strlen(name), PG_UTF8, GetDatabaseEncoding());
+}
+
 /* Column of the current row as an int, name or byte string. */
 static Datum
 column(uint64 row, int number)
@@ -362,7 +369,7 @@ load_objects(void)
 		FwKey		owner;
 		char	   *action = TextDatumGetCString(column(i, 3));
 		char	   *name = TextDatumGetCString(column(i, 4));
-		char	   *utf8 = pg_server_to_any(name, strlen(name), PG_UTF8);
+		char	   *utf8 = fw_convert(name, strlen(name), GetDatabaseEncoding(), PG_UTF8);
 
 		memset(&owner, 0, sizeof(owner));
 		namestrcpy(&owner.dbname, NameStr(*DatumGetName(column(i, 1))));
@@ -410,8 +417,8 @@ load_columns(void)
 		char	   *action = TextDatumGetCString(column(i, 3));
 		char	   *name = TextDatumGetCString(column(i, 4));
 		char	   *col = TextDatumGetCString(column(i, 5));
-		char	   *utf8 = pg_server_to_any(name, strlen(name), PG_UTF8);
-		char	   *column_utf8 = pg_server_to_any(col, strlen(col), PG_UTF8);
+		char	   *utf8 = fw_convert(name, strlen(name), GetDatabaseEncoding(), PG_UTF8);
+		char	   *column_utf8 = fw_convert(col, strlen(col), GetDatabaseEncoding(), PG_UTF8);
 
 		memset(&owner, 0, sizeof(owner));
 		namestrcpy(&owner.dbname, NameStr(*DatumGetName(column(i, 1))));
@@ -611,9 +618,7 @@ save_objects(void)
 		values[0] = NameGetDatum(&object->key.dbname);
 		values[1] = NameGetDatum(&object->key.rolename);
 		values[2] = CStringGetTextDatum(fw_action_name(object->key.action));
-		values[3] = CStringGetTextDatum(pg_any_to_server(object->key.name,
-														 strlen(object->key.name),
-														 PG_UTF8));
+		values[3] = CStringGetTextDatum(from_utf8(object->key.name));
 		if (SPI_execute_with_args("INSERT INTO sql_firewall.objects "
 								  "(dbname, rolename, action, name) "
 								  "VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
@@ -684,8 +689,7 @@ fw_uses_array(const char *uses, bool *complete)
 			*complete = false;
 		else
 			datums[count++] =
-				CStringGetTextDatum(pg_any_to_server(use, strlen(use),
-													 PG_UTF8));
+				CStringGetTextDatum(from_utf8(use));
 	}
 	return PointerGetDatum(construct_array(datums, count, TEXTOID, -1, false,
 										   TYPALIGN_INT));
@@ -874,11 +878,8 @@ save_columns(void)
 		values[0] = NameGetDatum(&col->key.object.dbname);
 		values[1] = NameGetDatum(&col->key.object.rolename);
 		values[2] = CStringGetTextDatum(fw_action_name(col->key.object.action));
-		values[3] = CStringGetTextDatum(pg_any_to_server(col->key.object.name,
-														 strlen(col->key.object.name),
-														 PG_UTF8));
-		values[4] = CStringGetTextDatum(pg_any_to_server(name, strlen(name),
-														 PG_UTF8));
+		values[3] = CStringGetTextDatum(from_utf8(col->key.object.name));
+		values[4] = CStringGetTextDatum(from_utf8(name));
 		if (SPI_execute_with_args("UPDATE sql_firewall.objects "
 								  "SET columns = array_append(columns, $5), "
 								  "columns_changed = (now() AT TIME ZONE 'UTC')::date "
