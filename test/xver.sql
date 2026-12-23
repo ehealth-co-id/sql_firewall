@@ -1,5 +1,6 @@
 create table t(id int, note text, ts timestamptz);
 create table u(id int, t_id int);
+create table c(v varchar, w varchar(8), b bigint);
 select note from t where id = 1;
 select * from t where id in (1,2,3) and note like 'a%';
 insert into t values (1,'a',now());
@@ -61,3 +62,5 @@ select case note when 'a' then 1 when 'b' then 2 end from t order by 1 desc null
 select id from t where note is not null and id > 0 is true limit 5;
 select json_build_object('a', id, 'b', note) ->> 'a', to_jsonb(t) @> '{"id":1}' from t;
 select id from t order by id fetch first 2 rows with ties;
+select 1 from c where v in ('a','b','c') and w not in ('d','e');
+select 1 from c where b in (1,2,3);

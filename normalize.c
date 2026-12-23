@@ -39,39 +39,6 @@ is_literal(const char *s)
 	return s[0] != '\0' && strchr("bBeExX", s[0]) != NULL && s[1] == '\'';
 }
 
-char *
-fw_normalize(const char *query)
-{
-	StringInfoData out;
-	core_yyscan_t scanner;
-	core_yy_extra_type extra;
-	core_YYSTYPE value;
-	YYLTYPE		location;
-	int			copied = 0;
-
-	initStringInfo(&out);
-	scanner = scanner_init(query, &extra, &ScanKeywords, ScanKeywordTokens);
-#if PG_VERSION_NUM < 190000
-	/* the statement was already parsed once; don't repeat warnings */
-	extra.escape_string_warning = false;
-#endif
-
-	while (core_yylex(&value, &location, scanner) != 0)
-	{
-		if (is_literal(extra.scanbuf + location))
-		{
-			appendBinaryStringInfo(&out, query + copied, location - copied);
-			appendStringInfoChar(&out, '?');
-			/* flex has terminated the current token in scanbuf */
-			copied = location + strlen(extra.scanbuf + location);
-		}
-	}
-	scanner_finish(scanner);
-
-	appendStringInfoString(&out, query + copied);
-	return out.data;
-}
-
 /* Is there a comment among the whitespace between two tokens? */
 static bool
 gap_has_comment(const char *from, const char *to)
@@ -118,6 +85,56 @@ fw_has_comment(const char *source, int location, int len)
 	if (!found && !stopped)
 		found = gap_has_comment(start + end, start + strlen(start));
 	return found;
+}
+
+/* What stands between two tokens, or before the first or after the last. */
+static void
+append_gap(StringInfo out, const char *from, const char *to, bool inner)
+{
+	if (gap_has_comment(from, to))
+		appendBinaryStringInfo(out, from, to - from);
+	else if (inner && to > from)
+		appendStringInfoChar(out, ' ');
+}
+
+/*
+ * The statement on one line, with '?' for its literals.  Line breaks and
+ * indentation between tokens become one space; a gap with a comment is left as
+ * it is, so that what follows a "--" comment stays on a line of its own.
+ */
+char *
+fw_normalize(const char *query)
+{
+	StringInfoData out;
+	core_yyscan_t scanner;
+	core_yy_extra_type extra;
+	core_YYSTYPE value;
+	YYLTYPE		location;
+	int			end = 0;		/* of the previous token */
+
+	initStringInfo(&out);
+	scanner = scanner_init(query, &extra, &ScanKeywords, ScanKeywordTokens);
+#if PG_VERSION_NUM < 190000
+	/* the statement was already parsed once; don't repeat warnings */
+	extra.escape_string_warning = false;
+#endif
+
+	while (core_yylex(&value, &location, scanner) != 0)
+	{
+		/* flex has terminated the current token in scanbuf */
+		int			len = strlen(extra.scanbuf + location);
+
+		append_gap(&out, query + end, query + location, out.len > 0);
+		if (is_literal(extra.scanbuf + location))
+			appendStringInfoChar(&out, '?');
+		else
+			appendBinaryStringInfo(&out, query + location, len);
+		end = location + len;
+	}
+	scanner_finish(scanner);
+
+	append_gap(&out, query + end, query + strlen(query), false);
+	return out.data;
 }
 
 static void

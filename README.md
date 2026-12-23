@@ -319,7 +319,8 @@ statement.
 
 - For `SELECT`, `INSERT`, `UPDATE`, `DELETE` and `MERGE` the digest covers the
   query tree after name resolution and view expansion. Letter case, aliases, the
-  order of `AND` and `OR` operands, the length of an `IN` list, the number of
+  order of `AND` and `OR` operands, the length of an `IN` list of two or more
+  constants (`IN (1)` is `= 1`, which is another statement), the number of
   `VALUES` rows and ordinary constants do not matter.
 - These constants do matter: booleans, values of `reg*` types, and every
   constant of a statement that calls a sensitive function or turns text into a

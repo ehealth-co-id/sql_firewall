@@ -178,6 +178,16 @@ equals 'constants are hidden' \
 	"$(sql -c "SELECT query FROM sql_firewall.sql_firewall_statements WHERE status = 'approved' AND query LIKE 'SELECT v FROM public_data WHERE%'")" \
 	'SELECT v FROM public_data WHERE id = ?'
 
+# The text kept is on one line, but not where a comment needs the line break.
+printf 'SELECT v,\n\t   v ,v\nFROM   public_data\n WHERE id = 5\n   AND v = %s\n' "'a
+b'" >/tmp/multiline.sql
+printf 'SELECT id, id, v -- why\n  FROM public_data\n' >/tmp/commented.sql
+PGOPTIONS='-c sql_firewall.firewall=learning' sql -c "$(cat /tmp/multiline.sql)" -c "$(cat /tmp/commented.sql)" >/dev/null
+settle
+equals 'text: on one line' "$(sql -c "SELECT query FROM sql_firewall.sql_firewall_statements WHERE query LIKE 'SELECT v, v ,v%'")" \
+	'SELECT v, v ,v FROM public_data WHERE id = ? AND v = ?'
+equals 'text: a comment keeps its line' "$(sql -c "SELECT position(E'-- why\n' in query) > 0 FROM sql_firewall.sql_firewall_statements WHERE query LIKE 'SELECT id, id, v%'")" t
+
 # Storage and administration.
 # rule STATUS QUERY: the number of rules of app with that status and text
 rule() { settle; sql -c "SELECT count(*) FROM sql_firewall.sql_firewall_statements WHERE rolename = 'app' AND status = '$1' AND query = '$2'"; }
@@ -488,6 +498,8 @@ mode disabled
 sql <<'SQL' >/dev/null || exit 1
 SELECT sql_firewall_reset();
 CREATE TABLE items (id int, v text);
+CREATE TABLE coded (v text, code varchar, big bigint);
+GRANT ALL ON coded TO app;
 CREATE TABLE other.items (id int, v text);
 CREATE SEQUENCE a; CREATE SEQUENCE b;
 CREATE VIEW items_view AS SELECT v FROM items;
@@ -503,6 +515,11 @@ pair 'constant'            allowed 'SELECT v FROM items WHERE id = 1'           
 pair 'alias'               allowed 'SELECT v FROM items WHERE id = 1'            'select t.v as x from items t where t.id = 3'
 pair 'operand order'       allowed "SELECT v FROM items WHERE id = 1 AND v = 'x'" "SELECT v FROM items WHERE v = 'y' AND id = 2"
 pair 'IN list length'      allowed 'SELECT v FROM items WHERE id IN (1,2)'       'SELECT v FROM items WHERE id IN (1,2,3,4)'
+pair 'IN list, varchar'    allowed "SELECT v FROM coded WHERE code IN ('a','b')"  "SELECT v FROM coded WHERE code IN ('c','d','e')"
+pair 'NOT IN, varchar'     allowed "SELECT v FROM coded WHERE code NOT IN ('a','b')" "SELECT v FROM coded WHERE code NOT IN ('c','d','e')"
+pair 'IN list, bigint'     allowed 'SELECT v FROM coded WHERE big IN (1,2)'       'SELECT v FROM coded WHERE big IN (3,4,5)'
+pair 'IN list, other column' blocked "SELECT big FROM coded WHERE v IN ('a','b')" "SELECT big FROM coded WHERE code IN ('a','b')"
+pair 'IN list, converted to names' blocked "SELECT v FROM coded WHERE v = ANY (ARRAY['a','b']::regclass[]::text[])" "SELECT v FROM coded WHERE v = ANY (ARRAY['items','secrets','public_data']::regclass[]::text[])"
 pair 'VALUES rows'         allowed "INSERT INTO items VALUES (1,'a'),(2,'b')"    "INSERT INTO items VALUES (3,'c'),(4,'d'),(5,'e')"
 pair 'VALUES row order'    allowed "INSERT INTO items VALUES (1,'a'),(2,NULL)"   "INSERT INTO items VALUES (3,NULL),(4,'b')"
 pair 'other cursor name'   allowed 'BEGIN; DECLARE c2 CURSOR FOR SELECT v FROM items WHERE id = 1; FETCH 2 FROM c2; CLOSE c2; COMMIT' 'BEGIN; DECLARE c3 CURSOR FOR SELECT v FROM items WHERE id = 1; FETCH 2 FROM c3; CLOSE c3; COMMIT'

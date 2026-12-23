@@ -83,7 +83,8 @@ typedef enum FwTag
 	 */
 	FW_QUERY_MERGE, FW_VAR_RETURNING, FW_WINDOWFUNC_EXT, FW_ONCONFLICT_LOCK, FW_XML_INDENT, FW_TABLEFUNC_EXT, FW_WINDOWCLAUSE_RUN,
 	FW_JSONCONSTRUCTOR_FORMAT,
-	FW_BASE						/* a statement without its outermost WHERE */
+	FW_BASE,					/* a statement without its outermost WHERE */
+	FW_COLLAPSED_CAST			/* a collapsed array that is converted whole */
 } FwTag;
 
 typedef struct Walker
@@ -641,11 +642,25 @@ put_const(Walker *c, const Const *node)
 /* ---------------- canonical forms ---------------- */
 
 /* A constant or external parameter, possibly relabeled. */
+/*
+ * A constant or parameter, possibly converted: "b IN (1, 2)" on a bigint column
+ * casts each element.  The conversion stays part of the element's encoding, so
+ * elements converted in different ways are not alike.
+ */
 static bool
 is_plain_value(const Node *item)
 {
-	while (item && IsA(item, RelabelType))
-		item = (const Node *) ((const RelabelType *) item)->arg;
+	for (;;)
+	{
+		if (item && IsA(item, RelabelType))
+			item = (const Node *) ((const RelabelType *) item)->arg;
+		else if (item && IsA(item, FuncExpr) &&
+				 ((const FuncExpr *) item)->funcformat == COERCE_IMPLICIT_CAST &&
+				 list_length(((const FuncExpr *) item)->args) == 1)
+			item = linitial(((const FuncExpr *) item)->args);
+		else
+			break;
+	}
 	return item && (IsA(item, Const) ||
 					(IsA(item, Param) &&
 					 ((const Param *) item)->paramkind == PARAM_EXTERN));
@@ -653,17 +668,39 @@ is_plain_value(const Node *item)
 
 /*
  * x IN (1, 2, 3): if every element of the array is a constant or a parameter
- * with the same encoding, write it once, without the length.
+ * with the same encoding, write it once, without the length.  The array may be
+ * converted as a whole, as "v IN ('a', 'b')" on a varchar column is to text[].
  */
 static bool
 put_collapsed_array(Walker *c, const Node *node)
 {
 	const ArrayExpr *array;
+	Node	   *conversion = NULL;	/* the node around the array, without it */
 	StringInfo	first = NULL;
 	Oid			element;
 	ListCell   *lc;
 
-	if (c->pin_all || node == NULL || !IsA(node, ArrayExpr))
+	if (c->pin_all || node == NULL)
+		return false;
+	if (IsA(node, RelabelType))
+	{
+		RelabelType *copy = palloc(sizeof(RelabelType));
+
+		*copy = *(const RelabelType *) node;
+		node = (const Node *) copy->arg;
+		copy->arg = NULL;
+		conversion = (Node *) copy;
+	}
+	else if (IsA(node, ArrayCoerceExpr))
+	{
+		ArrayCoerceExpr *copy = palloc(sizeof(ArrayCoerceExpr));
+
+		*copy = *(const ArrayCoerceExpr *) node;
+		node = (const Node *) copy->arg;
+		copy->arg = NULL;
+		conversion = (Node *) copy;
+	}
+	if (node == NULL || !IsA(node, ArrayExpr))
 		return false;
 	array = (const ArrayExpr *) node;
 	element = getBaseType(array->element_typeid);
@@ -685,7 +722,18 @@ put_collapsed_array(Walker *c, const Node *node)
 			return false;
 	}
 
-	put_tag(c, FW_COLLAPSED);
+	/* what the elements become matters as much as what they are */
+	if (conversion)
+	{
+		Oid			result = get_element_type(getBaseType(exprType(conversion)));
+
+		if (!OidIsValid(result) || result == BOOLOID || is_reg_type(result))
+			return false;
+		put_tag(c, FW_COLLAPSED_CAST);
+		put_node(c, conversion);
+	}
+	else
+		put_tag(c, FW_COLLAPSED);
 	put_type(c, array->array_typeid);
 	put_collation(c, array->array_collid);
 	put_encoded(c, first);
