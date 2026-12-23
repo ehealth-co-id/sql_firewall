@@ -149,19 +149,22 @@ extern void fw_put_tokens(StringInfo out, const char *query);
 
 /* fingerprint.c */
 extern bool fw_fingerprint_query(const Query *query, uint8 *digest,
-								 uint32 *risks);
+								 uint32 *risks, List **functions);
 extern bool fw_fingerprint_utility(const Node *stmt, const char *statement,
 								   uint8 *digest, uint32 *risks);
 extern void fw_sha256(const char *data, int len, uint8 *digest);
 
+/* facts.c */
+extern char *fw_describe_uses(const PlannedStmt *pstmt, const List *functions);
+
 /* plancarry.c */
 extern void fw_plan_attach(PlannedStmt *pstmt, const uint8 *digest,
-						   uint32 risks);
+						   uint32 risks, const List *functions);
 extern bool fw_plan_fetch(const PlannedStmt *pstmt, uint8 *digest,
-						  uint32 *risks);
+						  uint32 *risks, List **functions);
 
 /* risk.c */
-extern uint32 fw_assess_query(const Query *query);
+extern uint32 fw_assess_query(const Query *query, List **functions);
 extern char *fw_risk_list(uint32 risks);
 
 #endif							/* SQL_FIREWALL_H */

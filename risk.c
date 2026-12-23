@@ -14,6 +14,8 @@
 #include "postgres.h"
 
 #include "catalog/pg_class.h"
+#include "catalog/pg_namespace.h"
+#include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/parsenodes.h"
@@ -63,7 +65,13 @@ typedef struct Target
 	int			depth;
 } Target;
 
-static bool assess_walker(Node *node, uint32 *risks);
+typedef struct Assessment
+{
+	uint32		risks;
+	List	   *functions;		/* OIDs worth telling apart */
+} Assessment;
+
+static bool assess_walker(Node *node, Assessment *found);
 
 /* Does the expression name a column of the table being changed? */
 static bool
@@ -149,7 +157,7 @@ is_view(const RangeTblEntry *rte)
  * row-level security conditions, which are the table owner's, are left out.
  */
 static void
-assess_query(const Query *query, bool recursive_cte, uint32 *risks)
+assess_query(const Query *query, bool recursive_cte, Assessment *found)
 {
 	const SetOperationStmt *setop = (const SetOperationStmt *) query->setOperations;
 	ListCell   *lc;
@@ -161,24 +169,24 @@ assess_query(const Query *query, bool recursive_cte, uint32 *risks)
 
 		if (!target_walker(query->jointree ? query->jointree->quals : NULL,
 						   &target))
-			*risks |= FW_RISK_NO_WHERE;
+			found->risks |= FW_RISK_NO_WHERE;
 	}
 
 	/* the UNION that makes a CTE recursive is not one the statement added */
 	if (recursive_cte && setop)
 	{
 		if (has_union(setop->larg) || has_union(setop->rarg))
-			*risks |= FW_RISK_UNION;
+			found->risks |= FW_RISK_UNION;
 	}
 	else if (has_union(query->setOperations))
-		*risks |= FW_RISK_UNION;
+		found->risks |= FW_RISK_UNION;
 
 	foreach(lc, query->cteList)
 	{
 		CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
 
 		if (IsA(cte->ctequery, Query))
-			assess_query((Query *) cte->ctequery, cte->cterecursive, risks);
+			assess_query((Query *) cte->ctequery, cte->cterecursive, found);
 	}
 	foreach(lc, query->rtable)
 	{
@@ -187,21 +195,21 @@ assess_query(const Query *query, bool recursive_cte, uint32 *risks)
 		if (rte->rtekind == RTE_SUBQUERY)
 		{
 			if (!is_view(rte))
-				assess_query(rte->subquery, false, risks);
+				assess_query(rte->subquery, false, found);
 		}
 		else if (rte->rtekind == RTE_FUNCTION)
-			assess_walker((Node *) rte->functions, risks);
+			assess_walker((Node *) rte->functions, found);
 		else if (rte->rtekind == RTE_VALUES)
-			assess_walker((Node *) rte->values_lists, risks);
+			assess_walker((Node *) rte->values_lists, found);
 		else if (rte->rtekind == RTE_TABLEFUNC)
-			assess_walker((Node *) rte->tablefunc, risks);
+			assess_walker((Node *) rte->tablefunc, found);
 	}
-	(void) query_tree_walker((Query *) query, assess_walker, risks,
+	(void) query_tree_walker((Query *) query, assess_walker, found,
 							 QTW_IGNORE_RANGE_TABLE | QTW_IGNORE_CTE_SUBQUERIES);
 }
 
 static bool
-is_listed(Oid funcid, void *context)
+is_listed(Oid funcid)
 {
 	char	   *name = get_func_name(funcid);
 
@@ -210,6 +218,24 @@ is_listed(Oid funcid, void *context)
 			if (strcmp(name, listed_functions[i]) == 0)
 				return true;
 	return false;
+}
+
+/*
+ * Every function a node calls.  Those that only compute from their arguments
+ * and come with PostgreSQL are not worth keeping.
+ */
+static bool
+note_function(Oid funcid, void *context)
+{
+	Assessment *found = context;
+
+	if (is_listed(funcid))
+		found->risks |= FW_RISK_LISTED_FUNCTION;
+	else if (get_func_namespace(funcid) == PG_CATALOG_NAMESPACE &&
+			 func_volatile(funcid) == PROVOLATILE_IMMUTABLE)
+		return false;
+	found->functions = list_append_unique_oid(found->functions, funcid);
+	return false;				/* keep looking */
 }
 
 /*
@@ -238,13 +264,13 @@ assess_bool(const BoolExpr *expr, uint32 *risks)
 }
 
 static bool
-assess_walker(Node *node, uint32 *risks)
+assess_walker(Node *node, Assessment *found)
 {
 	if (node == NULL)
 		return false;
 	if (IsA(node, Query))
 	{
-		assess_query((Query *) node, false, risks);
+		assess_query((Query *) node, false, found);
 		return false;
 	}
 	/* row-level security's conditions on new rows */
@@ -252,10 +278,9 @@ assess_walker(Node *node, uint32 *risks)
 		return false;
 	/* "OR 1 = 1", but not "OR owner = current_user" */
 	if (IsA(node, BoolExpr) && ((BoolExpr *) node)->boolop != NOT_EXPR)
-		assess_bool((BoolExpr *) node, risks);
+		assess_bool((BoolExpr *) node, &found->risks);
 	/* also the functions behind operators and casts */
-	if (check_functions_in_node(node, is_listed, NULL))
-		*risks |= FW_RISK_LISTED_FUNCTION;
+	(void) check_functions_in_node(node, note_function, found);
 	if (IsA(node, OpExpr))
 	{
 		const OpExpr *op = (const OpExpr *) node;
@@ -264,19 +289,24 @@ assess_walker(Node *node, uint32 *risks)
 		if (op->opresulttype == BOOLOID && list_length(op->args) == 2 &&
 			IsA(linitial(op->args), Var) &&
 			equal(linitial(op->args), lsecond(op->args)))
-			*risks |= FW_RISK_CONSTANT_OR;
+			found->risks |= FW_RISK_CONSTANT_OR;
 	}
-	return expression_tree_walker(node, assess_walker, risks);
+	return expression_tree_walker(node, assess_walker, found);
 }
 
-/* The flags of a rewritten query. */
+/*
+ * The flags of a rewritten query, and in *functions, if not NULL, the OIDs of
+ * the functions it calls.
+ */
 uint32
-fw_assess_query(const Query *query)
+fw_assess_query(const Query *query, List **functions)
 {
-	uint32		risks = FW_RISK_ASSESSED;
+	Assessment	found = {FW_RISK_ASSESSED, NIL};
 
-	assess_query(query, false, &risks);
-	return risks;
+	assess_query(query, false, &found);
+	if (functions)
+		*functions = found.functions;
+	return found.risks;
 }
 
 /* The names of the flags separated by commas, or NULL if there are none. */

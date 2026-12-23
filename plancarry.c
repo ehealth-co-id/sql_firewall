@@ -25,9 +25,11 @@
 
 #define FW_CARRIER_ID	(-0x4657)
 #define FW_RISK_CARRIER_ID	(-0x4658)
+#define FW_FUNCTION_CARRIER_ID	(-0x4659)
 
 void
-fw_plan_attach(PlannedStmt *pstmt, const uint8 *digest, uint32 risks)
+fw_plan_attach(PlannedStmt *pstmt, const uint8 *digest, uint32 risks,
+			   const List *functions)
 {
 #if PG_VERSION_NUM >= 190000
 	char	   *hex = palloc(FW_DIGEST_LEN * 2 + 1);
@@ -40,12 +42,28 @@ fw_plan_attach(PlannedStmt *pstmt, const uint8 *digest, uint32 risks)
 	pstmt->extension_state = lappend(pstmt->extension_state,
 									 makeDefElem("sql_firewall_risks",
 												 (Node *) makeInteger(risks), -1));
+	if (functions != NIL)
+		pstmt->extension_state = lappend(pstmt->extension_state,
+										 makeDefElem("sql_firewall_functions",
+													 (Node *) list_copy(functions),
+													 -1));
 #else
+	ListCell   *function;
+
 	PlanInvalItem *flags = makeNode(PlanInvalItem);
 
 	flags->cacheId = FW_RISK_CARRIER_ID;
 	flags->hashValue = risks;
 	pstmt->invalItems = lappend(pstmt->invalItems, flags);
+
+	foreach(function, functions)
+	{
+		PlanInvalItem *item = makeNode(PlanInvalItem);
+
+		item->cacheId = FW_FUNCTION_CARRIER_ID;
+		item->hashValue = lfirst_oid(function);
+		pstmt->invalItems = lappend(pstmt->invalItems, item);
+	}
 
 	for (int i = 0; i < FW_DIGEST_LEN; i += 4)
 	{
@@ -63,11 +81,13 @@ fw_plan_attach(PlannedStmt *pstmt, const uint8 *digest, uint32 risks)
  * no flags.
  */
 bool
-fw_plan_fetch(const PlannedStmt *pstmt, uint8 *digest, uint32 *risks)
+fw_plan_fetch(const PlannedStmt *pstmt, uint8 *digest, uint32 *risks,
+			  List **functions)
 {
 	ListCell   *lc;
 
 	*risks = 0;
+	*functions = NIL;
 
 #if PG_VERSION_NUM >= 190000
 	foreach(lc, pstmt->extension_state)
@@ -76,6 +96,8 @@ fw_plan_fetch(const PlannedStmt *pstmt, uint8 *digest, uint32 *risks)
 
 		if (strcmp(item->defname, "sql_firewall_risks") == 0)
 			*risks = intVal(item->arg);
+		else if (strcmp(item->defname, "sql_firewall_functions") == 0)
+			*functions = (List *) item->arg;
 	}
 	foreach(lc, pstmt->extension_state)
 	{
@@ -112,6 +134,8 @@ fw_plan_fetch(const PlannedStmt *pstmt, uint8 *digest, uint32 *risks)
 		}
 		else if (item->cacheId == FW_RISK_CARRIER_ID)
 			*risks = item->hashValue;
+		else if (item->cacheId == FW_FUNCTION_CARRIER_ID)
+			*functions = lappend_oid(*functions, item->hashValue);
 	}
 	return len == FW_DIGEST_LEN;
 #endif

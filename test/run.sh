@@ -651,6 +651,35 @@ flagged '' 'SELECT v FROM risky WHERE id = 1 AND true'
 flagged '' 'SELECT v FROM risky WHERE 1 = 1'
 flagged '' 'SELECT v FROM risky WHERE id = 1 AND v = current_user'
 flagged no_where 'EXPLAIN DELETE FROM risky'
+# What a statement uses is logged with it.
+sql <<'SQL' >/dev/null || exit 1
+CREATE TABLE parent (id int PRIMARY KEY, note text);
+CREATE TABLE child (p int REFERENCES parent ON DELETE CASCADE);
+CREATE TABLE parts (id int) PARTITION BY RANGE (id);
+CREATE TABLE part1 PARTITION OF parts FOR VALUES FROM (0) TO (10);
+CREATE FUNCTION twice(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1 * 2';
+CREATE VIEW notes AS SELECT note FROM parent;
+INSERT INTO parent VALUES (1, 'x');
+INSERT INTO child VALUES (1);
+SQL
+# uses USES STATEMENT: the last statement logged is the one given, not one it ran
+uses() {
+	lines=$(wc -l </tmp/server.log)
+	out=$(PGOPTIONS='-c sql_firewall.firewall=learning -c sql_firewall.log_decisions=on' sql -c "$2") ||
+		not_ok "uses, run: $2" "$out"
+	equals "uses: $2" "$(tail -n +$((lines + 1)) /tmp/server.log | sed -n 's/.*Uses: //p' | sort -u | paste -sd ';')" "$1"
+}
+uses 'select public.risky' 'SELECT v FROM risky'
+uses 'insert public.risky' "INSERT INTO risky VALUES (1, 'a')"
+uses 'select public.risky, update public.risky' 'UPDATE risky SET v = v WHERE id = 1'
+uses 'select public.risky' 'SELECT v FROM risky WHERE id = 1 FOR UPDATE'
+uses 'select public.notes' 'SELECT note FROM notes'
+uses 'select public.parts' 'SELECT id FROM parts'
+uses '' 'SELECT lower(upper(1::text))'
+uses 'function public.twice' 'SELECT twice(2)'
+uses 'function pg_catalog.pg_sleep' 'SELECT pg_sleep(0)'
+uses 'function pg_catalog.now' 'SELECT now()'
+uses '' 'CREATE TEMP TABLE scratch (id int); SELECT id FROM scratch'
 # A generic plan carries the flags of the statement it was made from.
 lines=$(wc -l </tmp/server.log)
 PGOPTIONS='-c sql_firewall.firewall=learning -c sql_firewall.log_decisions=on -c plan_cache_mode=force_generic_plan' \

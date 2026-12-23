@@ -1836,7 +1836,8 @@ scratch_end(MemoryContext scratch, MemoryContext old)
  * understand.  The caller decides what that means.
  */
 bool
-fw_fingerprint_query(const Query *query, uint8 *digest, uint32 *risks)
+fw_fingerprint_query(const Query *query, uint8 *digest, uint32 *risks,
+					 List **functions)
 {
 	Walker		c = {0};
 	MemoryContext old;
@@ -1854,13 +1855,16 @@ fw_fingerprint_query(const Query *query, uint8 *digest, uint32 *risks)
 		put_node(&c, query);
 	}
 
-	*risks = 0;
 	if (!c.unsupported)
-	{
 		digest_of(c.out->data, c.out->len, digest);
-		*risks = fw_assess_query(query);
-	}
 	scratch_end(scratch, old);
+
+	/* after the scratch memory is gone: the list outlives this call */
+	*risks = 0;
+	if (functions)
+		*functions = NIL;
+	if (!c.unsupported)
+		*risks = fw_assess_query(query, functions);
 	return !c.unsupported;
 }
 
@@ -1908,7 +1912,8 @@ put_inner_query(Walker *c, const Node *inner, bool *unsupported)
 	if (!inner || !IsA(inner, Query) ||
 		((const Query *) inner)->commandType == CMD_UTILITY)
 		return false;
-	if (!fw_fingerprint_query((const Query *) inner, digest, &c->risks))
+	if (!fw_fingerprint_query((const Query *) inner, digest, &c->risks,
+							  NULL))
 		*unsupported = true;
 	else
 		appendBinaryStringInfo(c->out, (const char *) digest, FW_DIGEST_LEN);

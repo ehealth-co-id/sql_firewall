@@ -76,6 +76,7 @@ typedef struct Statement
 	const char *source;
 	int			location;
 	int			len;
+	const char *uses;			/* tables and functions, to be logged */
 } Statement;
 
 /* What to remember about a statement once it has passed the other checks. */
@@ -213,8 +214,12 @@ log_decision(const char *decision, FwKind kind, const uint8 *digest,
 					kind == FW_KIND_UTILITY ? "utility" : "query",
 					fw_rule_set[0] ? ", rule set " : "", fw_rule_set,
 					hex, text),
+			 fw_risk_list(risks) && statement->uses ?
+			 errdetail("Risks: %s\nUses: %s", fw_risk_list(risks),
+					   statement->uses) :
 			 fw_risk_list(risks) ?
-			 errdetail("Risks: %s", fw_risk_list(risks)) : 0,
+			 errdetail("Risks: %s", fw_risk_list(risks)) :
+			 statement->uses ? errdetail("Uses: %s", statement->uses) : 0,
 			 errhidestmt(true),
 			 errhidecontext(true)));
 }
@@ -328,11 +333,12 @@ fw_planner(Query *parse, const char *query_string, int cursorOptions,
 	uint8		digest[FW_DIGEST_LEN];
 	bool		fingerprinted = false;
 	uint32		risks = 0;
+	List	   *functions = NIL;
 	PlannedStmt *result;
 
 	/* before planning, which scribbles on the query */
 	if (is_active())
-		fingerprinted = fw_fingerprint_query(parse, digest, &risks);
+		fingerprinted = fw_fingerprint_query(parse, digest, &risks, &functions);
 
 #if PG_VERSION_NUM >= 190000
 	if (prev_planner)
@@ -350,7 +356,7 @@ fw_planner(Query *parse, const char *query_string, int cursorOptions,
 #endif
 
 	if (fingerprinted)
-		fw_plan_attach(result, digest, risks);
+		fw_plan_attach(result, digest, risks, functions);
 	return result;
 }
 
@@ -363,7 +369,11 @@ check_query(QueryDesc *queryDesc, Record *record)
 	pstmt->stmt_len};
 
 	uint32		risks;
-	bool		known = fw_plan_fetch(pstmt, digest, &risks);
+	List	   *functions;
+	bool		known = fw_plan_fetch(pstmt, digest, &risks, &functions);
+
+	if (fw_log_decisions)
+		statement.uses = fw_describe_uses(pstmt, functions);
 
 	check_statement(FW_KIND_QUERY, known ? digest : NULL, risks, &statement,
 					record);
