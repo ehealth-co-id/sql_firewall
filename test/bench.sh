@@ -1,8 +1,8 @@
 #!/bin/sh
 # Usage: test/bench.sh [PG_MAJOR]   (ENGINE=docker, or ENGINE with the path of wslc.exe)
 #
-# Cost of enforcing mode on pgbench -S, as enforcing/disabled throughput in
-# back-to-back pairs.  One statement repeated by every client is the worst case
+# Cost of the firewall on pgbench -S, as enforcing/disabled throughput in
+# back-to-back pairs.  MODE=permissive LEARN=0 measures statements without rules.  One statement repeated by every client is the worst case
 # for the shared lock and call counter.
 # CLIENTS, PAIRS, SECONDS_PER_RUN and SCALE change the load.
 set -eu
@@ -21,7 +21,7 @@ esac
 "$engine" run --rm --shm-size=8g -v "$root":/src:ro \
     -e CLIENTS="${CLIENTS:-1 $(nproc) $(($(nproc) * 2))}" \
     -e PAIRS="${PAIRS:-15}" -e SECONDS_PER_RUN="${SECONDS_PER_RUN:-5}" \
-    -e SCALE="${SCALE:-50}" sql_firewall_test:"$major" sh -c '
+    -e SCALE="${SCALE:-50}" -e MODE="${MODE:-enforcing}" -e LEARN="${LEARN:-1}" sql_firewall_test:"$major" sh -c '
     mkdir /build && cp /src/*.c /src/*.h /src/*.sql /src/*.control /src/Makefile /build &&
     make -C /build -s with_llvm=no install >/dev/null &&
     gosu postgres sh /src/test/bench-run.sh'
