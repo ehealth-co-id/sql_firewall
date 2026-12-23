@@ -311,6 +311,9 @@ guard_mask(void)
 {
 	static char *parsed = NULL;
 	static uint32 mask = 0;
+	uint32		new_mask = 0;
+	char	   *new_parsed;
+	char	   *old = parsed;
 	char	   *names;
 	List	   *list;
 	ListCell   *lc;
@@ -319,14 +322,17 @@ guard_mask(void)
 		return mask;
 
 	names = pstrdup(fw_guard_checks);
-	mask = 0;
 	if (SplitIdentifierString(names, ',', &list))
 		foreach(lc, list)
-			mask |= fw_risk_flag(lfirst(lc));
-	if (parsed)
-		pfree(parsed);
-	parsed = MemoryContextStrdup(TopMemoryContext, fw_guard_checks);
+			new_mask |= fw_risk_flag(lfirst(lc));
 	pfree(names);
+
+	/* may fail, so before anything kept is changed */
+	new_parsed = MemoryContextStrdup(TopMemoryContext, fw_guard_checks);
+	parsed = new_parsed;
+	mask = new_mask;
+	if (old)
+		pfree(old);
 	return mask;
 }
 
@@ -436,24 +442,34 @@ copy_uses(const List *uses)
 static void
 reset_uses_cache(void)
 {
+	static bool registered = false;
 	HASHCTL		info = {.keysize = sizeof(FwKey), .entrysize = sizeof(CachedUses)};
+	MemoryContext context;
+	HTAB	   *cache;
 
-	if (!uses_context)
-		CacheRegisterRelcacheCallback(forget_uses, (Datum) 0);
-	else
+	if (!registered)
 	{
-		/*
-		 * A statement still running may hold the old entries, so they stay
-		 * until its transaction ends.
-		 */
-		MemoryContextSetParent(uses_context, TopTransactionContext);
+		CacheRegisterRelcacheCallback(forget_uses, (Datum) 0);
+		registered = true;
 	}
-	uses_context = AllocSetContextCreate(TopMemoryContext,
-										 "sql_firewall uses",
-										 ALLOCSET_DEFAULT_SIZES);
-	info.hcxt = uses_context;
-	uses_cache = hash_create("sql_firewall uses", 64, &info,
-							 HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+
+	/* may fail, so before the old one is given up; freed then by its parent */
+	context = AllocSetContextCreate(CurrentMemoryContext,
+									"sql_firewall uses",
+									ALLOCSET_DEFAULT_SIZES);
+	info.hcxt = context;
+	cache = hash_create("sql_firewall uses", 64, &info,
+						HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+
+	/*
+	 * A statement still running may hold the old entries, so they stay until
+	 * its transaction ends.
+	 */
+	if (uses_context)
+		MemoryContextSetParent(uses_context, TopTransactionContext);
+	MemoryContextSetParent(context, TopMemoryContext);
+	uses_context = context;
+	uses_cache = cache;
 	uses_stale = false;
 }
 

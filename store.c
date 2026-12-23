@@ -187,11 +187,16 @@ fw_require_loaded(void)
 				 errhint("Add sql_firewall to shared_preload_libraries and restart the server.")));
 }
 
+/* For functions that need their caller to hold the lock. */
+#define ASSERT_LOCKED()		Assert(LWLockHeldByMe(fw->lock))
+#define ASSERT_EXCLUSIVE()	Assert(LWLockHeldByMeInMode(fw->lock, LW_EXCLUSIVE))
+
 /* ---------------- entries; the caller holds the lock exclusively ---------------- */
 
 static void
 set_text(FwEntry *entry, const char *query, int len, int encoding)
 {
+	ASSERT_EXCLUSIVE();
 	entry->encoding = encoding;
 	len = pg_encoding_mbcliplen(encoding, query, len, fw_query_size - 1);
 	memcpy(entry->query, query, len);
@@ -201,6 +206,7 @@ set_text(FwEntry *entry, const char *query, int len, int encoding)
 static void
 set_status(FwEntry *entry, FwStatus status)
 {
+	ASSERT_EXCLUSIVE();
 	if (entry->status == FW_LEARNED && !entry->saved)
 		fw->unsaved--;
 	fw->count[entry->status]--;
@@ -214,6 +220,7 @@ set_status(FwEntry *entry, FwStatus status)
 static void
 remove_seen(FwSeen *seen)
 {
+	ASSERT_EXCLUSIVE();
 	if (!seen->saved)
 		fw->unsaved_seen--;
 	fw->seen--;
@@ -229,6 +236,7 @@ new_entry(const FwKey *key, FwStatus status, const char *query, int len,
 	FwEntry    *entry = hash_search(fw_rules, key, HASH_ENTER, &found);
 	FwSeen	   *seen = hash_search(fw_seen, key, HASH_FIND, NULL);
 
+	ASSERT_EXCLUSIVE();
 	Assert(!found);
 	entry->status = status;
 	entry->saved = false;
@@ -252,6 +260,7 @@ new_entry(const FwKey *key, FwStatus status, const char *query, int len,
 static void
 remove_entry(FwEntry *entry)
 {
+	ASSERT_EXCLUSIVE();
 	if (entry->status == FW_LEARNED && !entry->saved)
 		fw->unsaved--;
 	fw->count[entry->status]--;
@@ -262,6 +271,7 @@ remove_entry(FwEntry *entry)
 static bool
 is_full(void)
 {
+	ASSERT_LOCKED();
 	return fw->count[FW_APPROVED] + fw->count[FW_LEARNED] >= fw_max_rules;
 }
 
@@ -421,6 +431,7 @@ evict_seen(void)
 	HASH_SEQ_STATUS seq;
 	FwSeen	   *seen;
 
+	ASSERT_EXCLUSIVE();
 	hash_seq_init(&seq, fw_seen);
 	while ((seen = hash_seq_search(&seq)) != NULL)
 		if (seen->saved || RecoveryInProgress())
@@ -779,6 +790,7 @@ new_object(const FwObjectKey *key)
 {
 	ObjectEntry *entry;
 
+	ASSERT_EXCLUSIVE();
 	if (fw->objects >= FW_MAX_OBJECTS)
 		return NULL;
 	entry = hash_search(fw_objects, key, HASH_ENTER, NULL);
@@ -890,6 +902,7 @@ fw_store_objects_known(const FwObjectKey *keys, int count, bool *known,
 static void
 remove_object(ObjectEntry *entry)
 {
+	ASSERT_EXCLUSIVE();
 	if (!entry->approved && !entry->saved)
 		fw->unsaved_objects--;
 	fw->objects--;
@@ -957,6 +970,7 @@ new_column(const FwColumnKey *key)
 {
 	ColumnEntry *entry;
 
+	ASSERT_EXCLUSIVE();
 	if (fw->columns >= FW_MAX_COLUMNS)
 		return NULL;
 	entry = hash_search(fw_columns, key, HASH_ENTER, NULL);
@@ -1073,6 +1087,7 @@ fw_store_saved_columns(const FwColumn *columns, int count)
 static void
 remove_column(ColumnEntry *entry)
 {
+	ASSERT_EXCLUSIVE();
 	if (!entry->approved && !entry->saved)
 		fw->unsaved_columns--;
 	fw->columns--;
@@ -1172,6 +1187,7 @@ add_count(FwCountKey *key)
 	CountEntry *entry;
 	bool		found;
 
+	ASSERT_EXCLUSIVE();
 	if (hash_search(fw_counts, key, HASH_FIND, NULL) == NULL &&
 		hash_get_num_entries(fw_counts) >= FW_MAX_COUNTS)
 	{
