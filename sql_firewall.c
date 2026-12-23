@@ -1197,7 +1197,10 @@ static void
 assign_sensitive_functions(const char *newval, void *extra)
 {
 	if (fw_sensitive_functions && strcmp(newval, fw_sensitive_functions) != 0)
+	{
+		fw_forget_names();		/* which calls are sensitive is kept too */
 		ResetPlanCache();
+	}
 }
 
 static bool

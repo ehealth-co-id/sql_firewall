@@ -407,6 +407,7 @@ extern bool fw_fingerprint_query(const Query *query, uint8 *digest,
 extern bool fw_fingerprint_utility(const Node *stmt, const char *statement,
 								   uint8 *digest, uint32 *risks);
 extern void fw_sha256(const char *data, int len, uint8 *digest);
+extern void fw_forget_names(void);
 
 /* facts.c */
 extern List *fw_collect_uses(const PlannedStmt *pstmt, const List *functions);

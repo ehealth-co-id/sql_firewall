@@ -1,7 +1,7 @@
 #!/bin/sh
 # Integration tests.  Needs an installed sql_firewall and a non-root user.
 set -u
-PATH="$(pg_config --bindir):$PATH"
+PATH="${PGBIN:-$(pg_config --bindir)}:$PATH"
 export PGDATA=/tmp/fwdata PGHOST=/tmp PGDATABASE=postgres
 failures=0
 
@@ -58,6 +58,7 @@ restart() { pg_ctl restart -s -w -l /tmp/server.log -m fast; }
 
 initdb -A trust -E UTF8 >/dev/null
 cat >> "$PGDATA/postgresql.conf" <<CONF
+logging_collector = off		# on in PGDG's RPMs; the log is read from stderr
 shared_preload_libraries = 'sql_firewall'
 unix_socket_directories = '/tmp'
 listen_addresses = ''
@@ -1088,6 +1089,29 @@ sleep 2
 mode disabled
 equals 'template: too many rules' "$(sql -c "SELECT state, parent_possible FROM sql_firewall.templates WHERE rules >= 60")" 'too many rules|f'
 equals 'reset: parents too' "$(sql -c 'SELECT count(*) FROM sql_firewall.parents')" 0
+
+# A backend keeps encoded names, and must drop them when an object is renamed.
+mode disabled
+sql -c "CREATE FUNCTION kept() RETURNS int LANGUAGE sql STABLE AS 'SELECT 7'" >/dev/null
+mode learning
+sql -U app -c 'SELECT kept()' >/dev/null
+mode enforcing
+out=$(printf '%s\n' 'SELECT kept();' \
+	"\\! PGOPTIONS='-c sql_firewall.firewall=disabled' psql -X -q -c 'ALTER FUNCTION kept() RENAME TO renamed'" \
+	'SELECT renamed();' | psql -X -q -At -U app 2>&1)
+equals 'names: a renamed function is another one' \
+	"$(echo "$out" | sed 's/.*Prohibited SQL statement.*/blocked/' | paste -sd ' ')" '7 blocked'
+mode disabled
+sql -c 'CREATE TABLE kept_t (id int)' -c 'GRANT ALL ON kept_t TO app' >/dev/null
+mode learning
+sql -U app -c 'SELECT count(*) FROM kept_t' >/dev/null
+mode enforcing
+out=$(printf '%s\n' 'SELECT count(*) FROM kept_t;' \
+	"\\! PGOPTIONS='-c sql_firewall.firewall=disabled' psql -X -q -c 'ALTER TABLE kept_t RENAME TO renamed_t'" \
+	'SELECT count(*) FROM renamed_t;' | psql -X -q -At -U app 2>&1)
+equals 'names: a renamed table is another one' \
+	"$(echo "$out" | sed 's/.*Prohibited SQL statement.*/blocked/' | paste -sd ' ')" '0 blocked'
+mode disabled
 
 # emergency_off wins over a role's own mode, in sessions already open.
 sql -c 'CREATE ROLE strict LOGIN' -c 'ALTER ROLE strict SET sql_firewall.firewall = enforcing' >/dev/null

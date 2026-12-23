@@ -93,38 +93,41 @@ fw_plan_attach(PlannedStmt *pstmt, const uint8 *digest, uint32 risks,
 #else
 	ListCell   *function;
 
-	PlanInvalItem *flags = makeNode(PlanInvalItem);
+	/* one allocation: the digests take many items */
+	int			digest_words = FW_DIGEST_LEN / 4;
+	PlanInvalItem *items = palloc0((1 + split_words + digest_words) *
+								   sizeof(PlanInvalItem));
+	PlanInvalItem *item = items;
 
-	flags->cacheId = FW_RISK_CARRIER_ID;
-	flags->hashValue = risks;
-	pstmt->invalItems = lappend(pstmt->invalItems, flags);
+	for (int i = 0; i < 1 + split_words + digest_words; i++)
+		items[i].type = T_PlanInvalItem;
+
+	item->cacheId = FW_RISK_CARRIER_ID;
+	item->hashValue = risks;
+	pstmt->invalItems = lappend(pstmt->invalItems, item++);
 
 	foreach(function, functions)
 	{
-		PlanInvalItem *item = makeNode(PlanInvalItem);
+		PlanInvalItem *called = makeNode(PlanInvalItem);
 
-		item->cacheId = FW_FUNCTION_CARRIER_ID;
-		item->hashValue = lfirst_oid(function);
-		pstmt->invalItems = lappend(pstmt->invalItems, item);
+		called->cacheId = FW_FUNCTION_CARRIER_ID;
+		called->hashValue = lfirst_oid(function);
+		pstmt->invalItems = lappend(pstmt->invalItems, called);
 	}
 
 	for (int i = 0; i < split_words; i++)
 	{
-		PlanInvalItem *item = makeNode(PlanInvalItem);
-
 		item->cacheId = FW_SPLIT_CARRIER_ID;
 		memcpy(&item->hashValue, split_digest(split, i / WORDS_PER_DIGEST) +
 			   4 * (i % WORDS_PER_DIGEST), 4);
-		pstmt->invalItems = lappend(pstmt->invalItems, item);
+		pstmt->invalItems = lappend(pstmt->invalItems, item++);
 	}
 
-	for (int i = 0; i < FW_DIGEST_LEN; i += 4)
+	for (int i = 0; i < digest_words; i++)
 	{
-		PlanInvalItem *item = makeNode(PlanInvalItem);
-
 		item->cacheId = FW_CARRIER_ID;
-		memcpy(&item->hashValue, digest + i, 4);
-		pstmt->invalItems = lappend(pstmt->invalItems, item);
+		memcpy(&item->hashValue, digest + 4 * i, 4);
+		pstmt->invalItems = lappend(pstmt->invalItems, item++);
 	}
 #endif
 }

@@ -37,6 +37,8 @@
 #include "nodes/primnodes.h"
 #include "nodes/value.h"
 #include "parser/parsetree.h"
+#include "utils/inval.h"
+#include "utils/hsearch.h"
 #include "utils/guc.h"
 #include "rewrite/rewriteManip.h"
 #include "utils/lsyscache.h"
@@ -96,6 +98,8 @@ typedef struct Walker
 } Walker;
 
 static void put_node(Walker *c, const void *node);
+static void put_type(Walker *c, Oid typid);
+static void put_namespace(Walker *c, Oid nsp);
 
 /* ---------------- primitives ---------------- */
 
@@ -151,10 +155,141 @@ compare_encoded(const void *a, const void *b)
 	return cmp != 0 ? cmp : x->len - y->len;
 }
 
+/* ---------------- what has been encoded before ---------------- */
+
+/*
+ * Encoding a schema, type, function or operator reads the catalogs, and the
+ * same ones come up every time a statement is planned.  Their bytes are kept
+ * until any of those catalogs changes.
+ */
+typedef enum FwName
+{
+	FW_NAME_NAMESPACE, FW_NAME_TYPE, FW_NAME_FUNCTION, FW_NAME_OPERATOR,
+	FW_NAME_RELATION
+} FwName;
+
+typedef struct NameKey
+{
+	uint32		kind;
+	Oid			oid;
+} NameKey;
+
+typedef struct NameEntry
+{
+	NameKey		key;			/* must be first */
+	bool		sensitive;		/* a sensitive call is among them */
+	uint64		relations;		/* relation_changes, for a relation */
+	int			len;
+	char	   *data;
+} NameEntry;
+
+#define FW_MAX_NAMES	4096
+
+static HTAB *names_cache = NULL;
+static MemoryContext names_context = NULL;
+static uint64 names_changes = 1;	/* counts what may have changed them */
+static uint64 names_cached_at = 0;
+/* pg_class changes far more often, so only relations are dropped then */
+static uint64 relation_changes = 1;
+
+void
+fw_forget_names(void)
+{
+	names_changes++;
+}
+
+static void
+#if PG_VERSION_NUM >= 190000
+names_changed(Datum arg, SysCacheIdentifier cacheid, uint32 hashvalue)
+#else
+names_changed(Datum arg, int cacheid, uint32 hashvalue)
+#endif
+{
+	if (cacheid == RELOID)
+		relation_changes++;
+	else
+		names_changes++;
+}
+
+static void
+reset_names(void)
+{
+	HASHCTL		info = {.keysize = sizeof(NameKey), .entrysize = sizeof(NameEntry)};
+
+	if (!names_context)
+	{
+		names_context = AllocSetContextCreate(TopMemoryContext,
+											  "sql_firewall names",
+											  ALLOCSET_SMALL_SIZES);
+		CacheRegisterSyscacheCallback(NAMESPACEOID, names_changed, (Datum) 0);
+		CacheRegisterSyscacheCallback(TYPEOID, names_changed, (Datum) 0);
+		CacheRegisterSyscacheCallback(PROCOID, names_changed, (Datum) 0);
+		CacheRegisterSyscacheCallback(OPEROID, names_changed, (Datum) 0);
+		CacheRegisterSyscacheCallback(RELOID, names_changed, (Datum) 0);
+	}
+	else
+		MemoryContextReset(names_context);
+	info.hcxt = names_context;
+	names_cache = hash_create("sql_firewall names", 128, &info,
+							  HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	names_cached_at = names_changes;
+}
+
+/* What encode() writes for this object, from the cache if it is there. */
+static void
+put_cached(Walker *c, FwName kind, Oid oid,
+		   void (*encode) (Walker *c, Oid oid))
+{
+	NameKey		key = {kind, oid};
+	NameEntry  *entry;
+	uint64		changes;
+	uint64		relations;
+	bool		sensitive;
+	bool		found;
+	int			start;
+
+	if (!names_cache || names_cached_at != names_changes ||
+		hash_get_num_entries(names_cache) >= FW_MAX_NAMES)
+		reset_names();
+	entry = hash_search(names_cache, &key, HASH_FIND, NULL);
+	if (entry && (kind != FW_NAME_RELATION ||
+				  entry->relations == relation_changes))
+	{
+		appendBinaryStringInfo(c->out, entry->data, entry->len);
+		c->sensitive |= entry->sensitive;
+		return;
+	}
+
+	/* no entry is held over encode(), which may empty the cache */
+	changes = names_changes;
+	relations = relation_changes;
+	start = c->out->len;
+	sensitive = c->sensitive;
+	c->sensitive = false;
+	encode(c, oid);
+	if (!c->unsupported && changes == names_changes &&
+		names_cached_at == changes &&
+		(kind != FW_NAME_RELATION || relations == relation_changes))
+	{
+		int			len = c->out->len - start;
+		char	   *data = MemoryContextAlloc(names_context, Max(len, 1));
+
+		memcpy(data, c->out->data + start, len);
+		entry = hash_search(names_cache, &key, HASH_ENTER, &found);
+		if (found)
+			pfree(entry->data);
+		entry->relations = relations;
+		entry->sensitive = c->sensitive;
+		entry->len = len;
+		entry->data = data;
+	}
+	c->sensitive |= sensitive;
+}
+
 /* ---------------- objects, by qualified name ---------------- */
 
 static void
-put_namespace(Walker *c, Oid nsp)
+encode_namespace(Walker *c, Oid nsp)
 {
 	if (!OidIsValid(nsp))
 		put_str(c, NULL);
@@ -175,7 +310,7 @@ put_local_name(Walker *c, const char *name, Oid nsp)
 }
 
 static void
-put_relation(Walker *c, Oid relid)
+encode_relation(Walker *c, Oid relid)
 {
 	char	   *name = OidIsValid(relid) ? get_rel_name(relid) : NULL;
 
@@ -196,7 +331,19 @@ put_relation(Walker *c, Oid relid)
 }
 
 static void
-put_type(Walker *c, Oid typid)
+put_namespace(Walker *c, Oid nsp)
+{
+	put_cached(c, FW_NAME_NAMESPACE, nsp, encode_namespace);
+}
+
+static void
+put_relation(Walker *c, Oid relid)
+{
+	put_cached(c, FW_NAME_RELATION, relid, encode_relation);
+}
+
+static void
+encode_type(Walker *c, Oid typid)
 {
 	HeapTuple	tuple;
 	Form_pg_type form;
@@ -216,6 +363,12 @@ put_type(Walker *c, Oid typid)
 	put_local_name(c, NameStr(form->typname), form->typnamespace);
 	put_namespace(c, form->typnamespace);
 	ReleaseSysCache(tuple);
+}
+
+static void
+put_type(Walker *c, Oid typid)
+{
+	put_cached(c, FW_NAME_TYPE, typid, encode_type);
 }
 
 static bool
@@ -255,7 +408,7 @@ is_string_type(Oid typid)
  * sql_firewall.sensitive_functions, or it turns text into a reg* value.
  */
 static void
-put_function(Walker *c, Oid funcid)
+encode_function(Walker *c, Oid funcid)
 {
 	HeapTuple	tuple;
 	Form_pg_proc form;
@@ -294,7 +447,13 @@ put_function(Walker *c, Oid funcid)
 }
 
 static void
-put_operator(Walker *c, Oid opno)
+put_function(Walker *c, Oid funcid)
+{
+	put_cached(c, FW_NAME_FUNCTION, funcid, encode_function);
+}
+
+static void
+encode_operator(Walker *c, Oid opno)
 {
 	HeapTuple	tuple;
 	Form_pg_operator form;
@@ -320,6 +479,12 @@ put_operator(Walker *c, Oid opno)
 	ReleaseSysCache(tuple);
 
 	put_function(c, code);
+}
+
+static void
+put_operator(Walker *c, Oid opno)
+{
+	put_cached(c, FW_NAME_OPERATOR, opno, encode_operator);
 }
 
 static void
@@ -1898,6 +2063,104 @@ split_query(Walker *c, const Query *query, FwSplit *split)
 	split->split = !c->unsupported;
 }
 
+/*
+ * A statement's flags, functions and parts depend only on what its digest
+ * covers, so they are worked out once for each.  A change to a function, for
+ * example to its volatility, forgets them all, like the names.
+ */
+typedef struct Derived
+{
+	uint8		digest[FW_DIGEST_LEN];	/* must be first */
+	uint64		changes;		/* names_changes when worked out */
+	uint32		risks;
+	int			nfunctions;
+	Oid		   *functions;
+	FwSplit		split;
+} Derived;
+
+#define FW_MAX_DERIVED	500
+
+static HTAB *derived_cache = NULL;
+static MemoryContext derived_context = NULL;
+
+static Derived *
+derived_find(const uint8 *digest)
+{
+	Derived    *derived;
+
+	if (!derived_cache)
+		return NULL;
+	derived = hash_search(derived_cache, digest, HASH_FIND, NULL);
+	return derived && derived->changes == names_changes ? derived : NULL;
+}
+
+/* changes is names_changes from before they were worked out */
+static void
+derived_add(const uint8 *digest, uint64 changes, uint32 risks,
+			const List *functions, const FwSplit *split)
+{
+	HASHCTL		info = {.keysize = FW_DIGEST_LEN, .entrysize = sizeof(Derived)};
+	Derived    *derived;
+	bool		found;
+	ListCell   *lc;
+
+	if (changes != names_changes)
+		return;
+	if (derived_cache && hash_get_num_entries(derived_cache) >= FW_MAX_DERIVED)
+	{
+		MemoryContextReset(derived_context);
+		derived_cache = NULL;
+	}
+	if (!derived_cache)
+	{
+		if (!derived_context)
+			derived_context = AllocSetContextCreate(TopMemoryContext,
+													"sql_firewall statements",
+													ALLOCSET_SMALL_SIZES);
+		info.hcxt = derived_context;
+		derived_cache = hash_create("sql_firewall statements", 64, &info,
+									HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
+	derived = hash_search(derived_cache, digest, HASH_ENTER, &found);
+	if (found && derived->functions)
+		pfree(derived->functions);
+	derived->changes = changes;
+	derived->risks = risks;
+	derived->split = *split;
+	derived->nfunctions = 0;
+	derived->functions = list_length(functions) == 0 ? NULL :
+		MemoryContextAlloc(derived_context,
+						   list_length(functions) * sizeof(Oid));
+	foreach(lc, functions)
+		derived->functions[derived->nfunctions++] = lfirst_oid(lc);
+}
+
+/*
+ * Where a statement is encoded.  Kept, as statements are planned one after
+ * another and encoding one never plans another.
+ */
+static StringInfo
+output_buffer(void)
+{
+	static StringInfoData buffer = {0};
+
+	/* an unusually long statement's is not kept */
+	if (buffer.data && buffer.maxlen > 64 * 1024)
+	{
+		pfree(buffer.data);
+		buffer.data = NULL;
+	}
+	if (!buffer.data)
+	{
+		MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
+
+		initStringInfo(&buffer);
+		MemoryContextSwitchTo(old);
+	}
+	resetStringInfo(&buffer);
+	return &buffer;
+}
+
 bool
 fw_fingerprint_query(const Query *query, uint8 *digest, uint32 *risks,
 					 List **functions, FwSplit *split)
@@ -1905,9 +2168,11 @@ fw_fingerprint_query(const Query *query, uint8 *digest, uint32 *risks,
 	Walker		c = {0};
 	MemoryContext old;
 	MemoryContext scratch = scratch_begin(&old);
+	Derived    *derived;
+	uint64		changes;
 
 	c.sensitive_names = sensitive_names();
-	c.out = makeStringInfo();
+	c.out = output_buffer();
 	put_node(&c, query);
 
 	/* Pinning only a sensitive call's own arguments could be bypassed. */
@@ -1920,18 +2185,34 @@ fw_fingerprint_query(const Query *query, uint8 *digest, uint32 *risks,
 
 	if (!c.unsupported)
 		digest_of(c.out->data, c.out->len, digest);
-	/* a sensitive call is matched with its constants, and only as a whole */
+	*risks = 0;
+	if (functions)
+		*functions = NIL;
 	memset(split, 0, sizeof(*split));
-	if (!c.unsupported && !c.sensitive)
+	derived = c.unsupported ? NULL : derived_find(digest);
+	changes = names_changes;
+	/* a sensitive call is matched with its constants, and only as a whole */
+	if (!c.unsupported && !c.sensitive && !derived)
 		split_query(&c, query, split);
 	scratch_end(scratch, old);
 
 	/* after the scratch memory is gone: the list outlives this call */
-	*risks = 0;
-	if (functions)
-		*functions = NIL;
-	if (!c.unsupported)
-		*risks = fw_assess_query(query, functions);
+	if (derived)
+	{
+		*risks = derived->risks;
+		*split = derived->split;
+		for (int i = 0; functions && i < derived->nfunctions; i++)
+			*functions = lappend_oid(*functions, derived->functions[i]);
+	}
+	else if (!c.unsupported)
+	{
+		List	   *called;
+
+		*risks = fw_assess_query(query, &called);
+		derived_add(digest, changes, *risks, called, split);
+		if (functions)
+			*functions = called;
+	}
 	return !c.unsupported;
 }
 
