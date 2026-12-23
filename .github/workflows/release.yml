@@ -1,10 +1,11 @@
 name: release
-# Pushes to master build and test the packages too: a tag's run can only read
-# the compiler cache saved on the default branch.
+# Only for release tags, v1.0 or v1.0.1: not for branches, nor for tags such as
+# v1.0-rc1.  Packages can also be built by hand.
 on:
   push:
-    branches: [master]
-    tags: ['v[0-9]+.[0-9]+*']
+    tags:
+      - 'v[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+'
   workflow_dispatch:
 permissions:
   contents: read
