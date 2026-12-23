@@ -162,7 +162,9 @@ sql -c 'ALTER ROLE app RESET compute_query_id' >/dev/null
 
 mode permissive
 out=$(sql -U app -c 'SELECT * FROM secrets WHERE id = 1')
-equals 'permissive: one warning and the row' "$(echo "$out" | grep -c 'WARNING') $(echo "$out" | grep -cx '1|s')" '1 1'
+equals 'permissive: a clean miss is quiet' "$(echo "$out" | grep -c 'WARNING') $(echo "$out" | grep -cx '1|s')" '0 1'
+out=$(sql -U app -c 'SELECT * FROM other.public_data')
+equals 'permissive: one warning for an unknown table' "$(echo "$out" | grep -c 'WARNING')" 1
 
 mode disabled
 equals 'sequence never advanced' "$(sql -c 'SELECT is_called FROM args')" f
@@ -771,6 +773,39 @@ sleep 2
 equals 'refused: its objects are not learned' "$(off -c "SELECT count(*) FROM sql_firewall.objects WHERE name = 'public.vetoed'")" 0
 sql -U app -c 'DELETE FROM seen' >/dev/null
 equals 'learned: its checks are kept' "$(row checks 'DELETE FROM seen')" '{no_where}'
+# In permissive, a statement without a rule passes quietly unless a check fires.
+mode disabled
+sql -c 'CREATE TABLE calm (id int, v text)' -c 'CREATE TABLE strange (id int)' \
+	-c "CREATE FUNCTION odd() RETURNS int LANGUAGE sql STABLE AS 'SELECT 1'" \
+	-c "CREATE FUNCTION commented() RETURNS bigint LANGUAGE plpgsql STABLE AS \$\$BEGIN
+		RETURN (SELECT count(*) FROM calm /* all of them */); END\$\$" \
+	-c 'GRANT ALL ON calm, strange TO app' >/dev/null
+mode learning
+sql -U app -c 'SELECT v FROM calm' -c 'SELECT commented()' >/dev/null
+settle
+off -c 'SELECT sql_firewall_stat_reset()' >/dev/null
+mode permissive
+# reports NAME WARNINGS STATEMENT [CHECKS]
+reports() {
+	out=$(sql -U app -c "$3")
+	equals "$1" "$(echo "$out" | grep -c 'Prohibited')" "$2"
+	[ $# -lt 4 ] || equals "$1: recorded" "$(row checks "$(echo "$3" | sed "s/'/''/g")")" "$4"
+}
+reports 'permissive: a new statement on known objects' 0 'SELECT id FROM calm' '{}'
+reports 'permissive: unknown table' 1 'SELECT id FROM strange' '{unknown_table}'
+reports 'permissive: reported once' 0 'SELECT id FROM strange'
+reports 'permissive: unknown action' 1 'DELETE FROM calm WHERE v IS NULL' '{unknown_table}'
+reports 'permissive: unknown function' 1 'SELECT odd()' '{unknown_function}'
+reports 'permissive: unknown utility' 1 'SHOW lock_timeout' '{unknown_utility}'
+reports 'permissive: transaction control' 0 'START TRANSACTION READ ONLY'
+reports 'permissive: comment' 1 'SELECT v, v FROM calm /* x */' '{comment}'
+reports 'permissive: comment after the statement' 1 'SELECT id, v FROM calm; -- x'
+reports 'permissive: dashes in a string' 0 "SELECT v, '-- /*' FROM calm"
+reports 'permissive: comment inside a function' 0 'SELECT commented(), 1'
+equals 'permissive: counted per check' \
+	"$(off -c "SELECT count FROM sql_firewall.sql_firewall_checks WHERE rolename = 'app' AND \"check\" = 'unknown_table'")" 3
+equals 'permissive: every miss counted' \
+	"$(off -c "SELECT count > 10 FROM sql_firewall.sql_firewall_checks WHERE rolename = 'app' AND \"check\" = 'no_rule'")" t
 # DDL would reach every database and role of a rule set.
 ddl='CREATE TEMP TABLE d (id int)'
 mode learning

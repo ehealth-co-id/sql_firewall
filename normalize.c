@@ -72,6 +72,50 @@ fw_normalize(const char *query)
 	return out.data;
 }
 
+/* Is there a comment among the whitespace between two tokens? */
+static bool
+gap_has_comment(const char *from, const char *to)
+{
+	for (const char *p = from; p + 1 < to; p++)
+		if ((p[0] == '-' && p[1] == '-') || (p[0] == '/' && p[1] == '*'))
+			return true;
+	return false;
+}
+
+/*
+ * Is there a comment in the statement at location, of len bytes or with len 0
+ * the rest of source, or after it and before the next one?
+ */
+bool
+fw_has_comment(const char *source, int location, int len)
+{
+	const char *start = source + Max(location, 0);
+	core_yyscan_t scanner;
+	core_yy_extra_type extra;
+	core_YYSTYPE value;
+	YYLTYPE		at;
+	int			end = 0;		/* of the previous token */
+	bool		found = false;
+	bool		stopped = false;
+
+	scanner = scanner_init(start, &extra, &ScanKeywords, ScanKeywordTokens);
+#if PG_VERSION_NUM < 190000
+	extra.escape_string_warning = false;
+#endif
+
+	while (!found && !stopped && core_yylex(&value, &at, scanner) != 0)
+	{
+		found = gap_has_comment(start + end, start + at);
+		stopped = len > 0 && at >= len && strcmp(extra.scanbuf + at, ";") != 0;
+		end = at + strlen(extra.scanbuf + at);
+	}
+	scanner_finish(scanner);
+
+	if (!found && !stopped)
+		found = gap_has_comment(start + end, start + strlen(start));
+	return found;
+}
+
 static void
 put_token(StringInfo out, char kind, const char *text)
 {

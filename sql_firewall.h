@@ -51,6 +51,15 @@ typedef enum FwMode
 #define FW_RISK_UNION				0x08
 #define FW_RISK_LISTED_FUNCTION		0x10
 #define FW_RISK_CONSTANT_AND		0x20
+/* found only when a statement without a rule runs, not carried on plans */
+#define FW_RISK_COMMENT				0x40
+#define FW_RISK_UNKNOWN_TABLE		0x80
+#define FW_RISK_UNKNOWN_FUNCTION	0x100
+#define FW_RISK_UNKNOWN_UTILITY		0x200
+#define FW_RISK_LAST				FW_RISK_UNKNOWN_UTILITY
+
+/* counted apart, per database, role and check; 0 is a statement without rule */
+#define FW_MAX_COUNTS	1000
 
 typedef enum FwKind
 {
@@ -162,6 +171,13 @@ typedef struct FwObject
 	char		name[FW_OBJECT_NAME_LEN];
 } FwObject;
 
+typedef struct FwCountKey
+{
+	NameData	dbname;			/* empty when there is no room to tell */
+	NameData	rolename;
+	uint32		check;			/* FW_RISK_*, or 0 */
+} FwCountKey;
+
 /* GUC variables */
 extern bool fw_log_decisions;
 extern int	fw_mode;
@@ -188,6 +204,13 @@ extern bool fw_store_learn(const FwKey *key, const char *query, int encoding,
 extern bool fw_store_see(const FwKey *key, FwStatus status, const char *query,
 						 int encoding, uint32 checks, const char *uses,
 						 int uses_len, const NameData *role);
+extern uint32 fw_store_seen_checks(const FwKey *key);
+extern bool fw_store_object_known(const FwObjectKey *key);
+extern void fw_store_count_check(const char *dbname, const char *rolename,
+								 uint32 check);
+extern void fw_store_foreach_count(void (*callback) (const FwCountKey *key,
+													 uint64 count, void *arg),
+								   void *arg);
 extern int	fw_store_unsaved_seen(FwSeen **seen, int limit);
 extern void fw_store_saved_seen(FwSeen *const *seen, int count);
 extern bool fw_store_forget(const FwKey *key);
@@ -228,6 +251,7 @@ extern void fw_deny_init(void);
 /* normalize.c */
 extern bool fw_is_generated_temp_name(const char *name);
 extern char *fw_normalize(const char *query);
+extern bool fw_has_comment(const char *source, int location, int len);
 extern void fw_put_tokens(StringInfo out, const char *query);
 
 /* fingerprint.c */

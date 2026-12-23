@@ -28,6 +28,7 @@
 #include "optimizer/planner.h"
 #include "parser/scansup.h"
 #include "storage/ipc.h"
+#include "tcop/tcopprot.h"
 #include "tcop/utility.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
@@ -80,6 +81,7 @@ typedef struct Statement
 	List	   *uses;			/* FwUse, once collected */
 	const PlannedStmt *plan;	/* of an optimizable statement */
 	const List *functions;		/* that it calls */
+	const Node *utility;		/* of a utility statement */
 	bool		ddl;
 } Statement;
 
@@ -276,6 +278,64 @@ see(const Record *record, FwStatus status)
 }
 
 /*
+ * A comment in what the client sent.  Statements run by functions have sources
+ * of their own, which their authors may comment.
+ */
+static bool
+is_commented(const Statement *statement)
+{
+	return debug_query_string &&
+		strcmp(statement->source, debug_query_string) == 0 &&
+		fw_has_comment(statement->source, statement->location, statement->len);
+}
+
+/* Is this a utility statement that a rule set has to know? */
+static bool
+needs_knowing(const Node *utility)
+{
+	/* a cursor's query and an explained one are checked when they start */
+	return !IsA(utility, TransactionStmt) && !IsA(utility, FetchStmt) &&
+		!IsA(utility, ClosePortalStmt) && !IsA(utility, DeclareCursorStmt) &&
+		!IsA(utility, ExplainStmt);
+}
+
+/* What a statement without a rule uses that its rule set never did. */
+static uint32
+unknown_checks(const FwKey *key, const Statement *statement)
+{
+	uint32		checks = 0;
+	ListCell   *lc;
+
+	foreach(lc, statement->uses)
+	{
+		const FwUse *use = lfirst(lc);
+		FwObjectKey object;
+
+		fw_object_key(&object, key, use->action, use->name);
+		if (!fw_store_object_known(&object))
+			checks |= use->action == FW_USE_FUNCTION ?
+				FW_RISK_UNKNOWN_FUNCTION : FW_RISK_UNKNOWN_TABLE;
+	}
+	if (statement->utility && needs_knowing(statement->utility))
+		checks |= FW_RISK_UNKNOWN_UTILITY;
+	return checks;
+}
+
+/* Count a statement without a rule, and each check that fired on it. */
+static void
+count_checks(const char *rolename, uint32 checks)
+{
+	const char *dbname = get_database_name(MyDatabaseId);
+
+	if (dbname == NULL)
+		return;
+	fw_store_count_check(dbname, rolename, 0);
+	for (uint32 check = 1; check <= FW_RISK_LAST; check <<= 1)
+		if (checks & check & ~FW_RISK_ASSESSED)
+			fw_store_count_check(dbname, rolename, check);
+}
+
+/*
  * Decide about a statement before it runs; digest is NULL if it has none.
  * The text is copied only if there is no rule.  In learning and permissive
  * mode *record says what to remember after PostgreSQL has accepted it.
@@ -287,6 +347,7 @@ check_statement(FwKind kind, const uint8 *digest, uint32 risks,
 	MemoryContext old;
 	char	   *text;
 	FwCheck		check;
+	uint32		checks;
 
 	record->query = NULL;
 	record->uses = NIL;
@@ -345,6 +406,14 @@ check_statement(FwKind kind, const uint8 *digest, uint32 risks,
 
 	namestrcpy(&record->role, GetUserNameFromId(GetUserId(), false));
 	collect_uses(statement);
+	checks = risks & ~FW_RISK_ASSESSED;
+	if (is_commented(statement))
+		checks |= FW_RISK_COMMENT;
+	/* while learning everything is new */
+	if (fw_mode != FW_MODE_LEARNING)
+		checks |= unknown_checks(&record->key, statement);
+	record->risks = checks;
+	count_checks(NameStr(record->role), checks);
 	record->uses = statement->uses;
 	record->status = fw_mode == FW_MODE_LEARNING ? FW_LEARNED : FW_OBSERVED;
 	/* DDL would reach every database and role of the set: a person decides */
@@ -358,9 +427,18 @@ check_statement(FwKind kind, const uint8 *digest, uint32 risks,
 		see(record, FW_PENDING);
 		record->query = NULL;
 	}
-	if (fw_mode != FW_MODE_LEARNING)
-		reject(check == FW_IS_REFUSED ? "statement is refused" :
-			   "no matching rule", kind, &record->key, text, risks);
+	/*
+	 * When not enforcing, an ordinary statement without a rule passes quietly,
+	 * and what a check finds is reported once for each statement.
+	 */
+	if (check == FW_IS_REFUSED)
+		reject("statement is refused", kind, &record->key, text, checks);
+	else if (fw_mode == FW_MODE_ENFORCING ||
+			 (fw_mode == FW_MODE_PERMISSIVE &&
+			  (checks & ~fw_store_seen_checks(&record->key)) != 0))
+		reject("no matching rule", kind, &record->key, text, checks);
+	else if (fw_mode == FW_MODE_PERMISSIVE && checks != 0)
+		fw_count_warning();
 
 	/* this has to outlive the statement's own transaction, for VACUUM */
 	old = MemoryContextSwitchTo(PortalContext ? PortalContext :
@@ -544,6 +622,7 @@ fw_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 												   statement_text(&statement),
 												   digest, &risks);
 
+		statement.utility = parsetree;
 		statement.ddl = GetCommandLogLevel(parsetree) == LOGSTMT_DDL;
 		check_statement(FW_KIND_UTILITY, known ? digest : NULL, risks,
 						&statement, &record);

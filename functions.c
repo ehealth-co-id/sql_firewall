@@ -37,6 +37,7 @@ PG_FUNCTION_INFO_V1(sql_firewall_reset);
 PG_FUNCTION_INFO_V1(sql_firewall_stat_warning_count);
 PG_FUNCTION_INFO_V1(sql_firewall_stat_error_count);
 PG_FUNCTION_INFO_V1(sql_firewall_stat_reset);
+PG_FUNCTION_INFO_V1(sql_firewall_check_counts);
 
 typedef struct RulesState
 {
@@ -102,6 +103,30 @@ put_rule(const FwKey *key, FwStatus status, const char *query, int encoding,
 
 	tuplestore_putvalues(state->rsinfo->setResult, state->rsinfo->setDesc,
 						 values, nulls);
+}
+
+static void
+put_count(const FwCountKey *key, uint64 count, void *arg)
+{
+	ReturnSetInfo *rsinfo = arg;
+	Datum		values[4];
+	bool		nulls[4] = {false};
+
+	values[0] = NameGetDatum(&key->dbname);
+	values[1] = NameGetDatum(&key->rolename);
+	values[2] = CStringGetTextDatum(key->check ? fw_risk_list(key->check) :
+									"no_rule");
+	values[3] = Int64GetDatum((int64) count);
+	tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
+}
+
+Datum
+sql_firewall_check_counts(PG_FUNCTION_ARGS)
+{
+	fw_require_loaded();
+	InitMaterializedSRF(fcinfo, 0);
+	fw_store_foreach_count(put_count, fcinfo->resultinfo);
+	return (Datum) 0;
 }
 
 Datum

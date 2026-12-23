@@ -44,6 +44,16 @@ static FwShared *fw = NULL;
 static HTAB *fw_rules = NULL;
 static HTAB *fw_objects = NULL;
 static HTAB *fw_seen = NULL;
+static HTAB *fw_counts = NULL;
+
+/* and room for one entry per check for those that don't fit */
+#define COUNT_ENTRIES	(FW_MAX_COUNTS + 32)
+
+typedef struct CountEntry
+{
+	FwCountKey	key;			/* must be first */
+	pg_atomic_uint64 count;
+} CountEntry;
 
 typedef struct ObjectEntry
 {
@@ -81,6 +91,8 @@ fw_store_shmem_request(void)
 	RequestAddinShmemSpace(hash_estimate_size(FW_MAX_OBJECTS,
 											  sizeof(ObjectEntry)));
 	RequestAddinShmemSpace(hash_estimate_size(FW_MAX_SEEN, seen_size()));
+	RequestAddinShmemSpace(hash_estimate_size(COUNT_ENTRIES,
+											  sizeof(CountEntry)));
 	RequestNamedLWLockTranche("sql_firewall", 1);
 }
 
@@ -124,6 +136,13 @@ fw_store_shmem_startup(void)
 							FW_MAX_SEEN,
 #endif
 							&info, HASH_ELEM | HASH_BLOBS);
+	info.keysize = sizeof(FwCountKey);
+	info.entrysize = sizeof(CountEntry);
+	fw_counts = ShmemInitHash("sql_firewall counts", COUNT_ENTRIES,
+#if PG_VERSION_NUM < 190000
+							  COUNT_ENTRIES,
+#endif
+							  &info, HASH_ELEM | HASH_BLOBS);
 
 	LWLockRelease(AddinShmemInitLock);
 }
@@ -447,6 +466,22 @@ fw_store_see(const FwKey *key, FwStatus status, const char *query,
 	return is_new;
 }
 
+/* The checks noted for a statement without a rule, to report each once. */
+uint32
+fw_store_seen_checks(const FwKey *key)
+{
+	FwSeen	   *seen;
+	uint32		checks = 0;
+
+	LWLockAcquire(fw->lock, LW_SHARED);
+	seen = hash_search(fw_seen, key, HASH_FIND, NULL);
+	if (seen)
+		checks = seen->checks;
+	LWLockRelease(fw->lock);
+
+	return checks;
+}
+
 /* Copy up to limit statements that need saving. */
 int
 fw_store_unsaved_seen(FwSeen **copies, int limit)
@@ -751,6 +786,18 @@ fw_store_saved_objects(const FwObject *objects, int count)
 	LWLockRelease(fw->lock);
 }
 
+bool
+fw_store_object_known(const FwObjectKey *key)
+{
+	bool		known;
+
+	LWLockAcquire(fw->lock, LW_SHARED);
+	known = hash_search(fw_objects, key, HASH_FIND, NULL) != NULL;
+	LWLockRelease(fw->lock);
+
+	return known;
+}
+
 static void
 remove_object(ObjectEntry *entry)
 {
@@ -813,6 +860,61 @@ void
 fw_store_synced(void)
 {
 	pg_atomic_write_u64(&fw->synced, (uint64) GetCurrentTimestamp());
+}
+
+/* ---------------- counts per check ---------------- */
+
+void
+fw_store_count_check(const char *dbname, const char *rolename, uint32 check)
+{
+	FwCountKey	key;
+	CountEntry *entry;
+
+	memset(&key, 0, sizeof(key));
+	strlcpy(NameStr(key.dbname), dbname, NAMEDATALEN);
+	strlcpy(NameStr(key.rolename), rolename, NAMEDATALEN);
+	key.check = check;
+
+	LWLockAcquire(fw->lock, LW_SHARED);
+	entry = hash_search(fw_counts, &key, HASH_FIND, NULL);
+	if (entry)
+		pg_atomic_fetch_add_u64(&entry->count, 1);
+	LWLockRelease(fw->lock);
+	if (entry)
+		return;
+
+	LWLockAcquire(fw->lock, LW_EXCLUSIVE);
+	if (hash_search(fw_counts, &key, HASH_FIND, NULL) == NULL &&
+		hash_get_num_entries(fw_counts) >= FW_MAX_COUNTS)
+	{
+		memset(&key.dbname, 0, sizeof(key.dbname));
+		memset(&key.rolename, 0, sizeof(key.rolename));
+	}
+	{
+		bool		found;
+
+		entry = hash_search(fw_counts, &key, HASH_ENTER, &found);
+		if (!found)
+			pg_atomic_init_u64(&entry->count, 0);
+		pg_atomic_fetch_add_u64(&entry->count, 1);
+	}
+	LWLockRelease(fw->lock);
+}
+
+/* The callback runs with the lock held. */
+void
+fw_store_foreach_count(void (*callback) (const FwCountKey *key, uint64 count,
+										 void *arg),
+					   void *arg)
+{
+	HASH_SEQ_STATUS seq;
+	CountEntry *entry;
+
+	LWLockAcquire(fw->lock, LW_SHARED);
+	hash_seq_init(&seq, fw_counts);
+	while ((entry = hash_seq_search(&seq)) != NULL)
+		callback(&entry->key, pg_atomic_read_u64(&entry->count), arg);
+	LWLockRelease(fw->lock);
 }
 
 /* The callback runs with the lock held. */
@@ -883,6 +985,15 @@ fw_error_count(void)
 void
 fw_reset_counts(void)
 {
+	HASH_SEQ_STATUS seq;
+	CountEntry *entry;
+
 	pg_atomic_write_u64(&fw->warnings, 0);
 	pg_atomic_write_u64(&fw->errors, 0);
+
+	LWLockAcquire(fw->lock, LW_EXCLUSIVE);
+	hash_seq_init(&seq, fw_counts);
+	while ((entry = hash_seq_search(&seq)) != NULL)
+		hash_search(fw_counts, &entry->key, HASH_REMOVE, NULL);
+	LWLockRelease(fw->lock);
 }

@@ -3,9 +3,10 @@
  * risk.c
  *		Flag statements that deserve a second look before their rule is kept.
  *
- * The flags are logged; they don't decide anything yet.  They must depend only
- * on what the fingerprint encodes: every statement with a digest then has the
- * same flags.  So the values of constants are never looked at.
+ * The flags are logged and reported; they don't block anything yet.  The ones
+ * found here must depend only on what the fingerprint encodes: every statement
+ * with a digest then has the same flags.  So the values of constants are never
+ * looked at.
  *
  * Copyright (c) 2026, eHealth.co.id (Aksara Digital Indonesia, PT)
  *
@@ -37,6 +38,10 @@ static const struct
 	{FW_RISK_CONSTANT_AND, "constant_and"},
 	{FW_RISK_UNION, "union"},
 	{FW_RISK_LISTED_FUNCTION, "listed_function"},
+	{FW_RISK_COMMENT, "comment"},
+	{FW_RISK_UNKNOWN_TABLE, "unknown_table"},
+	{FW_RISK_UNKNOWN_FUNCTION, "unknown_function"},
+	{FW_RISK_UNKNOWN_UTILITY, "unknown_utility"},
 };
 
 /*

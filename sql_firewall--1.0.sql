@@ -122,6 +122,22 @@ CREATE VIEW sql_firewall.sql_firewall_stat AS
 
 GRANT SELECT ON sql_firewall.sql_firewall_stat TO PUBLIC;
 
+-- Statements without a rule ('no_rule') and the checks that fired on them,
+-- since the start or sql_firewall_stat_reset().  For monitoring.
+CREATE FUNCTION sql_firewall_check_counts(
+    OUT dbname name,
+    OUT rolename name,
+    OUT "check" text,
+    OUT count bigint
+)
+RETURNS SETOF record
+AS 'MODULE_PATHNAME'
+LANGUAGE C STRICT VOLATILE;
+REVOKE ALL ON FUNCTION sql_firewall_check_counts() FROM PUBLIC;
+
+CREATE VIEW sql_firewall.sql_firewall_checks AS
+  SELECT * FROM sql_firewall_check_counts();
+
 -- Manage single rules.
 CREATE FUNCTION sql_firewall_approve(dbname name, rolename name, digest bytea)
 RETURNS boolean
