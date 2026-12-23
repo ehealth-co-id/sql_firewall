@@ -15,3 +15,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: ENGINE=docker test/cassert.sh
+  # Rules survive a major upgrade only while versions digest statements alike.
+  digests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: ENGINE=docker test/xver.sh
+  upgrade:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: ENGINE=docker test/upgrade.sh 15 18

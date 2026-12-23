@@ -1,0 +1,14 @@
+# PostgreSQL from PGDG's yum repository on Enterprise Linux 9.
+ARG PG_MAJOR=18
+FROM quay.io/rockylinux/rockylinux:9 AS server
+# An ARG from before FROM is empty in a stage until declared again.
+ARG PG_MAJOR
+RUN dnf install -y "https://download.postgresql.org/pub/repos/yum/reporpms/EL-9-$(uname -m)/pgdg-redhat-repo-latest.noarch.rpm" && \
+    dnf module disable -y postgresql && \
+    dnf install -y postgresql${PG_MAJOR}-server
+
+FROM server AS build
+ARG PG_MAJOR
+RUN dnf install -y dnf-plugins-core epel-release && \
+    dnf config-manager --set-enabled crb && \
+    dnf install -y ccache gcc make redhat-rpm-config rpm-build postgresql${PG_MAJOR}-devel

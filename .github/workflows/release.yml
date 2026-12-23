@@ -1,0 +1,68 @@
+name: release
+# Pushes to master build and test the packages too: a tag's run can only read
+# the compiler cache saved on the default branch.
+on:
+  push:
+    branches: [master]
+    tags: ['v[0-9]+.[0-9]+*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        format: [deb, rpm]
+        pg: [15, 16, 17, 18, 19]
+        arch: [amd64, arm64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    env:
+      ENGINE: docker
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set the package version from the tag
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          default=$(sed -n "s/^default_version *= *'\(.*\)'/\1/p" sql_firewall.control)
+          case $version in
+          "$default" | "$default".* | "$default"-*) echo "VERSION=$version" >> "$GITHUB_ENV" ;;
+          *) echo "tag $GITHUB_REF_NAME does not match default_version $default" >&2; exit 1 ;;
+          esac
+      - uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-${{ matrix.format }}-${{ matrix.pg }}-${{ matrix.arch }}-${{ github.sha }}
+          restore-keys: ccache-${{ matrix.format }}-${{ matrix.pg }}-${{ matrix.arch }}-
+      - run: packaging/build.sh ${{ matrix.format }} ${{ matrix.pg }}
+      - run: packaging/test.sh ${{ matrix.format }} ${{ matrix.pg }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.format }}-${{ matrix.pg }}-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          # GitHub renames assets with a "~" (pre-releases); SHA256SUMS must match.
+          for f in ./*~*; do
+            if [ -e "$f" ]; then mv "$f" "$(echo "$f" | tr '~' .)"; fi
+          done
+          sha256sum -- *.deb *.rpm > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              --draft --verify-tag --generate-notes ./*.deb ./*.rpm SHA256SUMS

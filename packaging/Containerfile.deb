@@ -1,0 +1,5 @@
+# Build on the oldest Debian supported, so the library runs on newer ones too.
+ARG PG_MAJOR=18
+FROM docker.io/library/postgres:${PG_MAJOR}-bookworm
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential ccache postgresql-server-dev-${PG_MAJOR}
