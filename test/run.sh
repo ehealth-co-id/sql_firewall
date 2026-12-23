@@ -823,6 +823,25 @@ equals 'ddl: a rule set waits for a person' "$(row "concat_ws(' ', status, dbnam
 ddl2='CREATE TEMP TABLE d2 (id int)'
 sql -U app -c "$ddl2" >/dev/null
 equals 'ddl: a role of its own learns it' "$(row status "$ddl2")" approved
+# The columns of each table action are recorded.
+mode disabled
+sql -c 'CREATE TABLE wide (a int, b int, c int, d int)' -c 'GRANT ALL ON wide TO app' >/dev/null
+# columns ACTION
+columns() { settle; sleep 2; off -c "SELECT array(SELECT unnest(columns) ORDER BY 1) FROM sql_firewall.objects
+	WHERE name = 'public.wide' AND action = '$1'"; }
+mode learning
+sql -U app -c 'SELECT a FROM wide WHERE b = 1' -c 'INSERT INTO wide (a, c) VALUES (1, 2)' \
+	-c 'UPDATE wide SET d = 1 WHERE a = 1' >/dev/null
+equals 'columns: read' "$(columns select)" '{a,b}'
+equals 'columns: inserted' "$(columns insert)" '{a,c}'
+equals 'columns: updated' "$(columns update)" '{d}'
+mode permissive
+sql -U app -c 'SELECT c FROM wide' -c 'DELETE FROM wide WHERE d = 9' >/dev/null
+equals 'columns: observed adds to a known table action' "$(columns select)" '{a,b,c,d}'
+equals 'columns: observed adds no table action' \
+	"$(off -c "SELECT count(*) FROM sql_firewall.objects WHERE name = 'public.wide' AND action = 'delete'")" 0
+sql -U app -c 'SELECT wide FROM wide' >/dev/null
+equals 'columns: a whole row' "$(columns select)" '{*,a,b,c,d}'
 # A statement's parts are kept, to form templates from.
 mode permissive
 sql -U app -c "SELECT v, id, v FROM calm WHERE v = 'a'" -c "SELECT v, id, v FROM calm WHERE id > 1 AND v = 'b'" \

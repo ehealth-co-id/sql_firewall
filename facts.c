@@ -14,6 +14,7 @@
  */
 #include "postgres.h"
 
+#include "access/sysattr.h"
 #include "catalog/namespace.h"
 #include "mb/pg_wchar.h"
 #include "nodes/parsenodes.h"
@@ -34,7 +35,7 @@ object_name(Oid nsp, const char *name)
 	return quote_qualified_identifier(schema, name);
 }
 
-static void
+static FwUse *
 add_use(List **uses, FwAction action, const char *name)
 {
 	FwUse	   *use;
@@ -43,18 +44,53 @@ add_use(List **uses, FwAction action, const char *name)
 
 	/* too long to keep, which only names of many non-ASCII bytes are */
 	if (strlen(utf8) >= FW_OBJECT_NAME_LEN)
-		return;
+		return NULL;
 	/* a statement may name a table twice */
 	foreach(lc, *uses)
 	{
 		use = lfirst(lc);
 		if (use->action == action && strcmp(use->name, utf8) == 0)
-			return;
+			return use;
 	}
-	use = palloc(sizeof(FwUse));
+	use = palloc0(sizeof(FwUse));
 	use->action = action;
 	use->name = pstrdup(utf8);
 	*uses = lappend(*uses, use);
+	return use;
+}
+
+/*
+ * A table used with one action, and the columns named for it, as in the plan's
+ * bit sets.  The whole row is "*".
+ */
+static void
+add_columns(List **uses, FwAction action, const char *table, Oid relid,
+			const Bitmapset *columns)
+{
+	FwUse	   *use = add_use(uses, action, table);
+	int			bit = -1;
+
+	if (use == NULL)
+		return;
+	while ((bit = bms_next_member(columns, bit)) >= 0)
+	{
+		AttrNumber	number = bit + FirstLowInvalidHeapAttributeNumber;
+		char	   *name = number == InvalidAttrNumber ? "*" :
+			get_attname(relid, number, true);
+		char	   *utf8;
+		ListCell   *lc;
+
+		if (name == NULL)
+			continue;
+		utf8 = pg_server_to_any(name, strlen(name), PG_UTF8);
+		if (strlen(utf8) >= NAMEDATALEN)
+			continue;
+		foreach(lc, use->columns)
+			if (strcmp(lfirst(lc), utf8) == 0)
+				break;
+		if (lc == NULL)
+			use->columns = lappend(use->columns, pstrdup(utf8));
+	}
 }
 
 /*
@@ -62,7 +98,8 @@ add_use(List **uses, FwAction action, const char *name)
  * FOR SHARE ask for UPDATE too, but change no column.
  */
 static void
-add_table(List **uses, Oid relid, AclMode perms, const Bitmapset *updated)
+add_table(List **uses, Oid relid, AclMode perms, const Bitmapset *selected,
+		  const Bitmapset *inserted, const Bitmapset *updated)
 {
 	const char *name;
 	Oid			nsp = get_rel_namespace(relid);
@@ -74,11 +111,11 @@ add_table(List **uses, Oid relid, AclMode perms, const Bitmapset *updated)
 	if (name == NULL)
 		return;
 	if (perms & ACL_SELECT)
-		add_use(uses, FW_USE_SELECT, name);
+		add_columns(uses, FW_USE_SELECT, name, relid, selected);
 	if (perms & ACL_INSERT)
-		add_use(uses, FW_USE_INSERT, name);
+		add_columns(uses, FW_USE_INSERT, name, relid, inserted);
 	if ((perms & ACL_UPDATE) && !bms_is_empty(updated))
-		add_use(uses, FW_USE_UPDATE, name);
+		add_columns(uses, FW_USE_UPDATE, name, relid, updated);
 	if (perms & ACL_DELETE)
 		add_use(uses, FW_USE_DELETE, name);
 }
@@ -104,6 +141,7 @@ fw_collect_uses(const PlannedStmt *pstmt, const List *functions)
 
 		if (!OidIsValid(info->checkAsUser))
 			add_table(&uses, info->relid, info->requiredPerms,
+					  info->selectedCols, info->insertedCols,
 					  info->updatedCols);
 	}
 #else
@@ -112,7 +150,8 @@ fw_collect_uses(const PlannedStmt *pstmt, const List *functions)
 		const RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
 
 		if (OidIsValid(rte->relid) && !OidIsValid(rte->checkAsUser))
-			add_table(&uses, rte->relid, rte->requiredPerms, rte->updatedCols);
+			add_table(&uses, rte->relid, rte->requiredPerms, rte->selectedCols,
+					  rte->insertedCols, rte->updatedCols);
 	}
 #endif
 

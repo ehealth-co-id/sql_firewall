@@ -71,6 +71,9 @@ CREATE TABLE sql_firewall.objects (
     action text NOT NULL
         CHECK (action IN ('select', 'insert', 'update', 'delete', 'function')),
     name text NOT NULL,         -- qualified, quoted where SQL needs it
+    columns text[] NOT NULL DEFAULT '{}',   -- of a table; '*' is a whole row
+    first_used date NOT NULL DEFAULT (now() AT TIME ZONE 'UTC'),
+    columns_changed date NOT NULL DEFAULT (now() AT TIME ZONE 'UTC'),
     PRIMARY KEY (dbname, rolename, action, name)
 );
 SELECT pg_catalog.pg_extension_config_dump('sql_firewall.objects', '');

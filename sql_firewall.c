@@ -491,27 +491,62 @@ check_statement(FwKind kind, const uint8 *digest, uint32 risks,
 	MemoryContextSwitchTo(old);
 }
 
-/* Runs after the statement got through; needs no catalog access. */
+/*
+ * Learning records the tables and functions a statement used, with the columns.
+ * Statements observed in permissive mode only add columns to tables already
+ * known.
+ */
 static void
-remember(const Record *record)
+learn_objects(const Record *record)
 {
+	bool		learning = fw_mode == FW_MODE_LEARNING;
+	bool		observed = fw_mode == FW_MODE_PERMISSIVE &&
+		record->query != NULL && record->status == FW_OBSERVED;
 	ListCell   *lc;
+
+	/* a standby can't write */
+	if (!(learning || observed) || record->uses == NIL || RecoveryInProgress())
+		return;
 
 	foreach(lc, record->uses)
 	{
 		const FwUse *use = lfirst(lc);
 		FwObjectKey key;
+		ListCell   *column;
+		bool		known;
 
-		/* only learning adds objects, and a standby can't write */
-		if (fw_mode != FW_MODE_LEARNING || RecoveryInProgress())
-			break;
 		fw_object_key(&key, &record->key, use->action, use->name);
-		if (!fw_store_learn_object(&key, use->name) &&
-			fw_store_full_warning_due())
-			ereport(WARNING,
-					(errmsg("sql_firewall cannot know more than %d tables and functions",
-							FW_MAX_OBJECTS)));
+		if (learning)
+		{
+			if (!fw_store_learn_object(&key, use->name))
+			{
+				if (fw_store_full_warning_due())
+					ereport(WARNING,
+							(errmsg("sql_firewall cannot know more than %d tables and functions",
+									FW_MAX_OBJECTS)));
+				continue;
+			}
+		}
+		else
+		{
+			fw_store_objects_known(&key, 1, &known);
+			if (!known)
+				continue;
+		}
+		foreach(column, use->columns)
+			if (!fw_store_learn_column(&key, lfirst(column)) &&
+				fw_store_full_warning_due())
+				ereport(WARNING,
+						(errmsg("sql_firewall cannot know more than %d columns",
+								FW_MAX_COLUMNS)));
 	}
+}
+
+/* Runs after the statement got through; needs no catalog access. */
+static void
+remember(const Record *record)
+{
+	learn_objects(record);
 
 	if (record->query == NULL)
 		return;

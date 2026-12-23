@@ -285,6 +285,55 @@ load_objects(void)
 	reported_dropped = dropped;
 }
 
+/* The known columns of those objects. */
+static void
+load_columns(void)
+{
+	static uint32 reported_dropped = 0;
+	uint32		dropped;
+	FwColumnKey *columns;
+	uint64		count;
+	uint64		usable = 0;
+
+	if (SPI_execute("SELECT dbname, rolename, action, name, unnest(columns) "
+					"FROM sql_firewall.objects", false, 0) != SPI_OK_SELECT)
+		elog(ERROR, "sql_firewall could not read the known columns");
+	count = SPI_processed;
+	columns = MemoryContextAllocHuge(CurrentMemoryContext,
+									 Max(count, 1) * sizeof(FwColumnKey));
+	for (uint64 i = 0; i < count; i++)
+	{
+		FwKey		owner;
+		char	   *action = TextDatumGetCString(column(i, 3));
+		char	   *name = TextDatumGetCString(column(i, 4));
+		char	   *col = TextDatumGetCString(column(i, 5));
+		char	   *utf8 = pg_server_to_any(name, strlen(name), PG_UTF8);
+		char	   *column_utf8 = pg_server_to_any(col, strlen(col), PG_UTF8);
+
+		memset(&owner, 0, sizeof(owner));
+		namestrcpy(&owner.dbname, NameStr(*DatumGetName(column(i, 1))));
+		namestrcpy(&owner.rolename, NameStr(*DatumGetName(column(i, 2))));
+		if (strlen(utf8) >= FW_OBJECT_NAME_LEN ||
+			strlen(column_utf8) >= NAMEDATALEN)
+			continue;
+		for (FwAction a = FW_USE_SELECT; a <= FW_USE_FUNCTION; a++)
+			if (strcmp(action, fw_action_name(a)) == 0)
+			{
+				memset(&columns[usable], 0, sizeof(FwColumnKey));
+				fw_object_key(&columns[usable].object, &owner, a, utf8);
+				strlcpy(NameStr(columns[usable].column), column_utf8,
+						NAMEDATALEN);
+				usable++;
+			}
+	}
+	dropped = fw_store_load_columns(columns, usable);
+	if (dropped != reported_dropped && dropped > 0)
+		ereport(LOG,
+				(errmsg("sql_firewall could not load %u known columns", dropped),
+				 errdetail("It knows at most %d.", FW_MAX_COLUMNS)));
+	reported_dropped = dropped;
+}
+
 void
 fw_loader_main(Datum arg)
 {
@@ -309,6 +358,7 @@ fw_loader_main(Datum arg)
 		{
 			reload_objects = false;
 			load_objects();
+			load_columns();
 		}
 		end();
 		MemoryContextSwitchTo(old);
@@ -452,6 +502,7 @@ save_objects(void)
 														 strlen(object->name),
 														 PG_UTF8));
 		if (SPI_execute_with_args("INSERT INTO sql_firewall.objects "
+								  "(dbname, rolename, action, name) "
 								  "VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
 								  4, types, values, NULL, false, 0) != SPI_OK_INSERT)
 			elog(ERROR, "sql_firewall could not save a known object");
@@ -684,6 +735,54 @@ prune_seen(void)
 				 errdetail("It keeps at most %d.", FW_MAX_SEEN_ROWS)));
 }
 
+/* Add one batch of new columns to their objects.  Returns false when none. */
+static bool
+save_columns(void)
+{
+	Oid			types[5] = {NAMEOID, NAMEOID, TEXTOID, TEXTOID, TEXTOID};
+	FwColumn   *columns = palloc(SAVE_BATCH * sizeof(FwColumn));
+	MemoryContext old = CurrentMemoryContext;
+	int			count = 0;
+
+	begin();
+	if (table_exists())
+	{
+		if (SPI_execute("LOCK TABLE sql_firewall.objects IN ROW EXCLUSIVE MODE",
+						false, 0) != SPI_OK_UTILITY)
+			elog(ERROR, "sql_firewall could not lock the known objects");
+		count = fw_store_unsaved_columns(columns, SAVE_BATCH);
+	}
+	for (int i = 0; i < count; i++)
+	{
+		FwColumn   *col = &columns[i];
+		const char *name = NameStr(col->key.column);
+		Datum		values[5];
+
+		values[0] = NameGetDatum(&col->key.object.dbname);
+		values[1] = NameGetDatum(&col->key.object.rolename);
+		values[2] = CStringGetTextDatum(fw_action_name(col->key.object.action));
+		values[3] = CStringGetTextDatum(pg_any_to_server(col->table,
+														 strlen(col->table),
+														 PG_UTF8));
+		values[4] = CStringGetTextDatum(pg_any_to_server(name, strlen(name),
+														 PG_UTF8));
+		if (SPI_execute_with_args("UPDATE sql_firewall.objects "
+								  "SET columns = array_append(columns, $5), "
+								  "columns_changed = (now() AT TIME ZONE 'UTC')::date "
+								  "WHERE dbname = $1 AND rolename = $2 "
+								  "AND action = $3 AND name = $4 "
+								  "AND NOT $5 = ANY (columns)",
+								  5, types, values, NULL, false, 0) != SPI_OK_UPDATE)
+			elog(ERROR, "sql_firewall could not save a known column");
+	}
+	end();
+	MemoryContextSwitchTo(old);
+	fw_store_saved_columns(columns, count);
+	pfree(columns);
+
+	return count == SAVE_BATCH;
+}
+
 /* Runs on a primary only.  If it fails, only learning is delayed. */
 void
 fw_saver_main(Datum arg)
@@ -704,6 +803,8 @@ fw_saver_main(Datum arg)
 			while (save_batch())
 				CHECK_FOR_INTERRUPTS();
 			while (save_objects())
+				CHECK_FOR_INTERRUPTS();
+			while (save_columns())
 				CHECK_FOR_INTERRUPTS();
 			/* last, and not for long, so that a flood delays no learning */
 			{

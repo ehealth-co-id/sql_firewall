@@ -33,6 +33,7 @@
 #define FW_USES_LEN		1024
 #define FW_MAX_ROLES	3
 #define FW_MAX_OBJECTS	20000	/* known tables and functions */
+#define FW_MAX_COLUMNS	30000	/* known columns of them, per action */
 /* a quoted, qualified name in UTF-8 */
 #define FW_OBJECT_NAME_LEN	264
 /* block if the rules were last known to be current longer ago than this (ms) */
@@ -183,6 +184,7 @@ typedef struct FwUse
 {
 	FwAction	action;
 	char	   *name;			/* qualified, in UTF-8 */
+	List	   *columns;		/* of a table: names in UTF-8, or "*" */
 } FwUse;
 
 /* A known object, hashed as raw bytes like FwKey. */
@@ -206,6 +208,19 @@ typedef struct FwCountKey
 	NameData	rolename;
 	uint32		check;			/* FW_RISK_*, or 0 */
 } FwCountKey;
+
+/* A known column of a table action, hashed as raw bytes like FwKey. */
+typedef struct FwColumnKey
+{
+	FwObjectKey object;
+	NameData	column;
+} FwColumnKey;
+
+typedef struct FwColumn
+{
+	FwColumnKey key;
+	char		table[FW_OBJECT_NAME_LEN];	/* the object's name */
+} FwColumn;
 
 /* GUC variables */
 extern bool fw_log_decisions;
@@ -259,6 +274,10 @@ extern int	fw_store_unsaved_objects(FwObject *objects, int limit);
 extern void fw_store_saved_objects(const FwObject *objects, int count);
 extern uint32 fw_store_load_objects(const FwObject *objects, uint64 count);
 extern void fw_store_forget_objects(void);
+extern bool fw_store_learn_column(const FwObjectKey *object, const char *column);
+extern int	fw_store_unsaved_columns(FwColumn *columns, int limit);
+extern void fw_store_saved_columns(const FwColumn *columns, int count);
+extern uint32 fw_store_load_columns(const FwColumnKey *columns, uint64 count);
 extern void fw_store_foreach(void (*callback) (const FwKey *key,
 											   FwStatus status,
 											   const char *query,

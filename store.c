@@ -35,6 +35,8 @@ typedef struct FwShared
 	int			unsaved_seen;
 	int			objects;		/* entries of fw_objects */
 	int			unsaved_objects;
+	int			columns;		/* entries of fw_columns */
+	int			unsaved_columns;
 	pg_atomic_uint64 synced;	/* when the rules were last current; 0 never */
 	pg_atomic_uint64 full_warned;	/* last warning that the rules are full */
 	pg_atomic_uint64 warnings;
@@ -44,6 +46,7 @@ typedef struct FwShared
 static FwShared *fw = NULL;
 static HTAB *fw_rules = NULL;
 static HTAB *fw_objects = NULL;
+static HTAB *fw_columns = NULL;
 static HTAB *fw_seen = NULL;
 static HTAB *fw_counts = NULL;
 
@@ -64,6 +67,14 @@ typedef struct ObjectEntry
 	bool		seen;			/* used by fw_store_load_objects() */
 	char		name[FW_OBJECT_NAME_LEN];
 } ObjectEntry;
+
+typedef struct ColumnEntry
+{
+	FwColumnKey key;			/* must be first */
+	bool		approved;		/* in the table */
+	bool		saved;			/* learned, and already saved */
+	bool		seen;			/* used by fw_store_load_columns() */
+} ColumnEntry;
 
 static Size
 entry_size(void)
@@ -91,6 +102,8 @@ fw_store_shmem_request(void)
 													   entry_size())));
 	RequestAddinShmemSpace(hash_estimate_size(FW_MAX_OBJECTS,
 											  sizeof(ObjectEntry)));
+	RequestAddinShmemSpace(hash_estimate_size(FW_MAX_COLUMNS,
+											  sizeof(ColumnEntry)));
 	RequestAddinShmemSpace(hash_estimate_size(FW_MAX_SEEN, seen_size()));
 	RequestAddinShmemSpace(hash_estimate_size(COUNT_ENTRIES,
 											  sizeof(CountEntry)));
@@ -137,6 +150,13 @@ fw_store_shmem_startup(void)
 							FW_MAX_SEEN,
 #endif
 							&info, HASH_ELEM | HASH_BLOBS);
+	info.keysize = sizeof(FwColumnKey);
+	info.entrysize = sizeof(ColumnEntry);
+	fw_columns = ShmemInitHash("sql_firewall columns", FW_MAX_COLUMNS,
+#if PG_VERSION_NUM < 190000
+							   FW_MAX_COLUMNS,
+#endif
+							   &info, HASH_ELEM | HASH_BLOBS);
 	info.keysize = sizeof(FwCountKey);
 	info.entrysize = sizeof(CountEntry);
 	fw_counts = ShmemInitHash("sql_firewall counts", COUNT_ENTRIES,
@@ -612,7 +632,7 @@ fw_store_has_unsaved(void)
 
 	LWLockAcquire(fw->lock, LW_SHARED);
 	result = fw->unsaved > 0 || fw->unsaved_objects > 0 ||
-		fw->unsaved_seen > 0;
+		fw->unsaved_columns > 0 || fw->unsaved_seen > 0;
 	LWLockRelease(fw->lock);
 
 	return result;
@@ -894,7 +914,167 @@ fw_store_load_objects(const FwObject *objects, uint64 count)
 	return dropped;
 }
 
-/* Forget the objects that are not in the table. */
+/* ---------------- known columns ---------------- */
+
+static void
+column_key(FwColumnKey *key, const FwObjectKey *object, const char *column)
+{
+	memset(key, 0, sizeof(*key));
+	key->object = *object;
+	strlcpy(NameStr(key->column), column, NAMEDATALEN);
+}
+
+/* The caller holds the lock exclusively; NULL if there is no room. */
+static ColumnEntry *
+new_column(const FwColumnKey *key)
+{
+	ColumnEntry *entry;
+
+	if (fw->columns >= FW_MAX_COLUMNS)
+		return NULL;
+	entry = hash_search(fw_columns, key, HASH_ENTER, NULL);
+	entry->approved = entry->saved = entry->seen = false;
+	fw->columns++;
+	return entry;
+}
+
+/* Queue a column for saving.  Returns false if there is no room. */
+bool
+fw_store_learn_column(const FwObjectKey *object, const char *column)
+{
+	FwColumnKey key;
+	ColumnEntry *entry;
+	bool		known;
+	bool		room = true;
+
+	column_key(&key, object, column);
+	LWLockAcquire(fw->lock, LW_SHARED);
+	entry = hash_search(fw_columns, &key, HASH_FIND, NULL);
+	known = entry && (entry->approved || !entry->saved);
+	LWLockRelease(fw->lock);
+	if (known)
+		return true;
+
+	LWLockAcquire(fw->lock, LW_EXCLUSIVE);
+	entry = hash_search(fw_columns, &key, HASH_FIND, NULL);
+	if (!entry)
+	{
+		if (new_column(&key))
+			fw->unsaved_columns++;
+		else
+			room = false;
+	}
+	else if (!entry->approved && entry->saved)
+	{
+		/* saved but not loaded yet: it may be gone, so save again */
+		entry->saved = false;
+		fw->unsaved_columns++;
+	}
+	LWLockRelease(fw->lock);
+
+	return room;
+}
+
+int
+fw_store_unsaved_columns(FwColumn *columns, int limit)
+{
+	HASH_SEQ_STATUS seq;
+	ColumnEntry *entry;
+	int			n = 0;
+
+	LWLockAcquire(fw->lock, LW_SHARED);
+	hash_seq_init(&seq, fw_columns);
+	while ((entry = hash_seq_search(&seq)) != NULL)
+	{
+		ObjectEntry *object;
+
+		if (entry->approved || entry->saved)
+			continue;
+		object = hash_search(fw_objects, &entry->key.object, HASH_FIND, NULL);
+		columns[n].key = entry->key;
+		strlcpy(columns[n].table, object ? object->name : "",
+				sizeof(columns[n].table));
+		if (++n == limit)
+		{
+			hash_seq_term(&seq);
+			break;
+		}
+	}
+	LWLockRelease(fw->lock);
+
+	return n;
+}
+
+void
+fw_store_saved_columns(const FwColumn *columns, int count)
+{
+	LWLockAcquire(fw->lock, LW_EXCLUSIVE);
+	for (int i = 0; i < count; i++)
+	{
+		ColumnEntry *entry = hash_search(fw_columns, &columns[i].key,
+										 HASH_FIND, NULL);
+
+		if (entry && !entry->approved && !entry->saved)
+		{
+			entry->saved = true;
+			fw->unsaved_columns--;
+		}
+	}
+	LWLockRelease(fw->lock);
+}
+
+static void
+remove_column(ColumnEntry *entry)
+{
+	if (!entry->approved && !entry->saved)
+		fw->unsaved_columns--;
+	fw->columns--;
+	hash_search(fw_columns, &entry->key, HASH_REMOVE, NULL);
+}
+
+/*
+ * Make the known columns those of the table, keeping unsaved ones.  Returns the
+ * number that did not fit.
+ */
+uint32
+fw_store_load_columns(const FwColumnKey *columns, uint64 count)
+{
+	HASH_SEQ_STATUS seq;
+	ColumnEntry *entry;
+	uint32		dropped = 0;
+
+	LWLockAcquire(fw->lock, LW_EXCLUSIVE);
+	hash_seq_init(&seq, fw_columns);
+	while ((entry = hash_seq_search(&seq)) != NULL)
+		entry->seen = false;
+	for (uint64 i = 0; i < count; i++)
+		if ((entry = hash_search(fw_columns, &columns[i], HASH_FIND, NULL)))
+			entry->seen = true;
+	hash_seq_init(&seq, fw_columns);
+	while ((entry = hash_seq_search(&seq)) != NULL)
+		if (entry->approved && !entry->seen)
+			remove_column(entry);
+
+	for (uint64 i = 0; i < count; i++)
+	{
+		entry = hash_search(fw_columns, &columns[i], HASH_FIND, NULL);
+		if (!entry)
+			entry = new_column(&columns[i]);
+		if (!entry)
+		{
+			dropped++;
+			continue;
+		}
+		if (!entry->approved && !entry->saved)
+			fw->unsaved_columns--;
+		entry->approved = true;
+	}
+	LWLockRelease(fw->lock);
+
+	return dropped;
+}
+
+/* Forget the objects and columns that are not in the table. */
 void
 fw_store_forget_objects(void)
 {
@@ -906,6 +1086,14 @@ fw_store_forget_objects(void)
 	while ((entry = hash_seq_search(&seq)) != NULL)
 		if (!entry->approved)
 			remove_object(entry);
+	{
+		ColumnEntry *column;
+
+		hash_seq_init(&seq, fw_columns);
+		while ((column = hash_seq_search(&seq)) != NULL)
+			if (!column->approved)
+				remove_column(column);
+	}
 	LWLockRelease(fw->lock);
 }
 
