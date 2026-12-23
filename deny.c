@@ -49,6 +49,7 @@ static bool
 is_active(void)
 {
 	return denied[0] != '\0' && fw_mode != FW_MODE_DISABLED &&
+		!fw_emergency_off &&
 		!creating_extension && !fw_internal;
 }
 

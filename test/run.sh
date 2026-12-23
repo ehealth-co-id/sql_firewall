@@ -698,6 +698,21 @@ mode disabled
 
 equals 'objects: forgotten by a reset' "$(sql -c 'SELECT sql_firewall_reset()' -c 'SELECT count(*) FROM sql_firewall.objects' | tail -1)" 0
 
+# emergency_off wins over a role's own mode, in sessions already open.
+sql -c 'CREATE ROLE strict LOGIN' -c 'ALTER ROLE strict SET sql_firewall.firewall = enforcing' >/dev/null
+settle
+printf '%s\n' 'SELECT 41;' \
+	"\\! echo 'sql_firewall.emergency_off = on' >>$PGDATA/postgresql.conf && pg_ctl reload -s && sleep 1" \
+	'SELECT 41;' \
+	"\\! echo 'sql_firewall.emergency_off = off' >>$PGDATA/postgresql.conf && pg_ctl reload -s && sleep 1" \
+	'SELECT 41;' >"$PGDATA/off.sql"
+out=$(psql -X -q -At -U strict -f "$PGDATA/off.sql" 2>&1)
+equals 'emergency_off: overrides the role, then ends' \
+	"$(echo "$out" | sed 's/.*Prohibited SQL statement.*/blocked/' | paste -sd ' ')" 'blocked 41 blocked'
+out=$(sql -c 'ALTER ROLE strict SET sql_firewall.emergency_off = on')
+case $out in *'cannot be changed now'*) ok 'emergency_off: not per role' ;; *) not_ok 'emergency_off: not per role' "$out" ;; esac
+rm -f "$PGDATA/off.sql"
+
 pg_ctl stop -s -m fast
 
 # Without preload the functions must report an error, not crash.

@@ -133,6 +133,7 @@ typedef struct FwObject
 /* GUC variables */
 extern bool fw_log_decisions;
 extern int	fw_mode;
+extern bool fw_emergency_off;
 extern int	fw_max_rules;
 extern int	fw_query_size;
 extern char *fw_sensitive_functions;

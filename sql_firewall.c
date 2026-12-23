@@ -44,6 +44,7 @@ void		_PG_init(void);
 
 bool		fw_log_decisions = false;
 int			fw_mode = FW_MODE_DISABLED;
+bool		fw_emergency_off = false;
 int			fw_max_rules = 5000;
 int			fw_query_size = 1024;
 char	   *fw_sensitive_functions = NULL;
@@ -341,7 +342,7 @@ remember(const Record *record)
 static bool
 is_active(void)
 {
-	return fw_mode != FW_MODE_DISABLED && !creating_extension && !fw_internal &&
+	return fw_mode != FW_MODE_DISABLED && !fw_emergency_off && !creating_extension && !fw_internal &&
 		!IsParallelWorker();
 }
 
@@ -520,6 +521,14 @@ assign_mode(int newval, void *extra)
 		ResetPlanCache();
 }
 
+/* Plans made while off carry no digest, so plan again. */
+static void
+assign_emergency_off(bool newval, void *extra)
+{
+	if (newval != fw_emergency_off)
+		ResetPlanCache();
+}
+
 static void
 assign_sensitive_functions(const char *newval, void *extra)
 {
@@ -583,6 +592,12 @@ _PG_init(void)
 							 NULL, &fw_mode,
 							 FW_MODE_DISABLED, mode_options,
 							 PGC_SUSET, 0, NULL, assign_mode, NULL);
+
+	/* from the configuration file only, so no role setting can override it */
+	DefineCustomBoolVariable("sql_firewall.emergency_off",
+							 "Stops all checking, whatever the mode of a role or session.",
+							 NULL, &fw_emergency_off, false,
+							 PGC_SIGHUP, 0, NULL, assign_emergency_off, NULL);
 	DefineCustomStringVariable("sql_firewall.sensitive_functions",
 							   "Statements calling these functions are matched with their constants.",
 							   NULL, &fw_sensitive_functions,
