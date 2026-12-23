@@ -1,4 +1,4 @@
-2026-12-21 Ibrohim Kholilul Islam
+2026-12-24 Ibrohim Kholilul Islam
 
 	* Version 1.0
 	* Port to PostgreSQL 15 to 19; drop 9.4.
@@ -11,7 +11,17 @@
 	* Add approve and delete for single rules, and pending rules.
 	* Learn only statements PostgreSQL accepts.
 	* Allow setting sql_firewall.firewall per role and database.
-	* Add sql_firewall.denied_functions.
+	* Add sql_firewall.denied_functions and sql_firewall.log_decisions.
+	* Add guard mode: a statement without a rule runs unless a chosen check
+	  fires, such as a table, function or utility statement never used.
+	* Report in permissive mode only what a check finds, once per statement.
+	* Record observed, pending and refused statements, with review and
+	  candidate views and sql_firewall_refuse().
+	* Add shared rule sets, templates, parents and column sealing.
+	* Add status, recent-block and check-count views, and
+	  sql_firewall.emergency_off.
+	* Keep rules across major PostgreSQL upgrades with pg_upgrade.
+	* Build deb and rpm packages for PostgreSQL 15 to 19.
 	* Remove export_rule()/import_rule().
 	* Add tests.
 

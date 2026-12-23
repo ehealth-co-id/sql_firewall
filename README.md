@@ -29,15 +29,15 @@ has passed the privilege check and started to run.
 
 ### From a package
 
-Download the package for your PostgreSQL major version and architecture from
+Download the package for your PostgreSQL major version (x86-64 only) from
 [Releases](https://github.com/ehealth-co-id/sql_firewall/releases). The `.deb`
 files are built on Debian 12 and the `.rpm` files on Enterprise Linux 9, both for
 [PGDG](https://www.postgresql.org/download/)'s PostgreSQL.
 
 ```sh
 sha256sum -c --ignore-missing SHA256SUMS
-sudo apt-get install ./postgresql-18-sql-firewall_1.0-1_amd64.deb   # Debian
-sudo dnf install ./sql_firewall_18-1.0-1.el9.x86_64.rpm             # EL 9
+sudo apt-get install ./postgresql-18-sql-firewall_1.0.0-1_amd64.deb   # Debian
+sudo dnf install ./sql_firewall_18-1.0.0-1.el9.x86_64.rpm             # EL 9
 ```
 
 Installing changes no configuration and restarts nothing. After an upgrade,
@@ -437,7 +437,7 @@ packaging/build.sh deb 18   # or rpm
 packaging/test.sh deb 18
 ```
 
-To release, push a tag such as `v1.0` that starts with `default_version`. GitHub
+To release, push a tag such as `v1.0.0` that starts with `default_version`. GitHub
 Actions builds every package and attaches them to a draft release to publish.
 
 [docs/DESIGN.md](docs/DESIGN.md) explains how it works and what is not built.

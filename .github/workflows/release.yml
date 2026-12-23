@@ -16,8 +16,7 @@ jobs:
       matrix:
         format: [deb, rpm]
         pg: [15, 16, 17, 18, 19]
-        arch: [amd64, arm64]
-    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     env:
       ENGINE: docker
     steps:
@@ -34,13 +33,13 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: .ccache
-          key: ccache-${{ matrix.format }}-${{ matrix.pg }}-${{ matrix.arch }}-${{ github.sha }}
-          restore-keys: ccache-${{ matrix.format }}-${{ matrix.pg }}-${{ matrix.arch }}-
+          key: ccache-${{ matrix.format }}-${{ matrix.pg }}-${{ github.sha }}
+          restore-keys: ccache-${{ matrix.format }}-${{ matrix.pg }}-
       - run: packaging/build.sh ${{ matrix.format }} ${{ matrix.pg }}
       - run: packaging/test.sh ${{ matrix.format }} ${{ matrix.pg }}
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.format }}-${{ matrix.pg }}-${{ matrix.arch }}
+          name: ${{ matrix.format }}-${{ matrix.pg }}
           path: dist/*
           if-no-files-found: error
 
