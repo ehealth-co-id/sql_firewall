@@ -28,6 +28,7 @@
 #include "postmaster/interrupt.h"
 #include "storage/latch.h"
 #include "tcop/tcopprot.h"
+#include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/inval.h"
@@ -123,7 +124,7 @@ table_exists(void)
 	schema = get_namespace_oid("sql_firewall", true);
 	if (!OidIsValid(schema))
 		return false;
-	rules_oid = get_relname_relid("rules", schema);
+	rules_oid = get_relname_relid("statements", schema);
 	objects_oid = get_relname_relid("objects", schema);
 	return OidIsValid(rules_oid) && OidIsValid(objects_oid);
 }
@@ -175,15 +176,20 @@ load(void)
 	int64		skipped;
 	uint32		dropped;
 
-	if (SPI_execute_with_args("SELECT count(*) FROM sql_firewall.rules "
-							  "WHERE fingerprint_version <> $1 OR pg_version <> $2",
+	if (SPI_execute_with_args("SELECT count(*) FROM sql_firewall.statements "
+							  "WHERE status IN ('approved', 'refused') AND "
+							  "(fingerprint_version <> $1 OR pg_version <> $2)",
 							  2, types, values, NULL, false, 0) != SPI_OK_SELECT)
 		elog(ERROR, "sql_firewall could not read the rules");
 	skipped = DatumGetInt64(column(0, 1));
 
-	if (SPI_execute_with_args("SELECT dbname, rolename, kind, digest, encoding, query "
-							  "FROM sql_firewall.rules "
-							  "WHERE fingerprint_version = $1 AND pg_version = $2",
+	/* refused rows first, so that sql_firewall.max never leaves one out */
+	if (SPI_execute_with_args("SELECT dbname, rolename, kind, digest, encoding, query, "
+							  "status = 'refused' "
+							  "FROM sql_firewall.statements "
+							  "WHERE status IN ('approved', 'refused') AND "
+							  "fingerprint_version = $1 AND pg_version = $2 "
+							  "ORDER BY 7 DESC",
 							  2, types, values, NULL, false, 0) != SPI_OK_SELECT)
 		elog(ERROR, "sql_firewall could not read the rules");
 
@@ -202,6 +208,7 @@ load(void)
 		namestrcpy(&rule->key.rolename, NameStr(*DatumGetName(column(i, 2))));
 		rule->key.kind = DatumGetInt32(column(i, 3));
 		rule->encoding = DatumGetInt32(column(i, 5));
+		rule->refused = DatumGetBool(column(i, 7));
 		if (VARSIZE_ANY_EXHDR(digest) != FW_DIGEST_LEN ||
 			!PG_VALID_BE_ENCODING(rule->encoding))
 			continue;
@@ -317,7 +324,7 @@ save_batch(void)
 	if (table_exists())
 	{
 		/* delete and reset exclude this, so nothing they forget comes back */
-		if (SPI_execute("LOCK TABLE sql_firewall.rules IN ROW EXCLUSIVE MODE",
+		if (SPI_execute("LOCK TABLE sql_firewall.statements IN ROW EXCLUSIVE MODE",
 						false, 0) != SPI_OK_UTILITY)
 			elog(ERROR, "sql_firewall could not lock the rules");
 		rules = palloc(SAVE_BATCH * sizeof(FwRule));
@@ -342,9 +349,17 @@ save_batch(void)
 		values[5] = Int32GetDatum(PG_VERSION_NUM / 10000);
 		values[6] = Int32GetDatum(rule->encoding);
 		values[7] = PointerGetDatum(query);
-		if (SPI_execute_with_args("INSERT INTO sql_firewall.rules "
-								  "VALUES ($1, $2, $3, $4, $5, $6, $7, $8) "
-								  "ON CONFLICT DO NOTHING",
+		/* what was only observed or rejected is learned; refused stays */
+		if (SPI_execute_with_args("INSERT INTO sql_firewall.statements AS s "
+								  "(dbname, rolename, kind, digest, "
+								  "fingerprint_version, pg_version, encoding, "
+								  "query, status, approved_at) "
+								  "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, "
+								  "'approved', now()) "
+								  "ON CONFLICT (dbname, rolename, kind, digest, "
+								  "fingerprint_version, pg_version) DO UPDATE "
+								  "SET status = 'approved', approved_at = now() "
+								  "WHERE s.status IN ('observed', 'pending')",
 								  8, types, values, NULL, false, 0) != SPI_OK_INSERT)
 			elog(ERROR, "sql_firewall could not save a learned rule");
 	}
@@ -406,6 +421,162 @@ save_objects(void)
 	return count == SAVE_BATCH;
 }
 
+static Datum
+names(const NameData *values, int count)
+{
+	Datum		datums[FW_MAX_ROLES];
+
+	for (int i = 0; i < count; i++)
+		datums[i] = NameGetDatum(&values[i]);
+	return PointerGetDatum(construct_array(datums, count, NAMEOID, NAMEDATALEN,
+										   false, TYPALIGN_CHAR));
+}
+
+/* "action name" strings ended by an empty one, as a text array */
+static Datum
+texts(const char *uses)
+{
+	Datum		datums[FW_USES_LEN / 2];
+	int			count = 0;
+
+	for (const char *use = uses; *use; use += strlen(use) + 1)
+		datums[count++] = CStringGetTextDatum(pg_any_to_server(use, strlen(use),
+															   PG_UTF8));
+	return PointerGetDatum(construct_array(datums, count, TEXTOID, -1, false,
+										   TYPALIGN_INT));
+}
+
+/*
+ * Save one batch of observed and pending statements.  They add evidence to
+ * such rows only, and never change an approved or refused one.
+ */
+static int
+save_seen(void)
+{
+	Oid			types[12] = {NAMEOID, NAMEOID, INT4OID, BYTEAOID, INT4OID,
+	INT4OID, INT4OID, BYTEAOID, TEXTOID, TEXTOID, TEXTARRAYOID, NAMEARRAYOID};
+	FwSeen	  **copies = NULL;
+	MemoryContext old = CurrentMemoryContext;
+	int			count = 0;
+
+	begin();
+	if (table_exists())
+	{
+		/* delete and reset exclude this, so nothing they forget comes back */
+		if (SPI_execute("LOCK TABLE sql_firewall.statements IN ROW EXCLUSIVE MODE",
+						false, 0) != SPI_OK_UTILITY)
+			elog(ERROR, "sql_firewall could not lock the statements");
+		copies = palloc(SAVE_BATCH * sizeof(FwSeen *));
+		count = fw_store_unsaved_seen(copies, SAVE_BATCH);
+	}
+	for (int i = 0; i < count; i++)
+	{
+		FwSeen	   *seen = copies[i];
+		int			len = strlen(seen->data);
+		bytea	   *digest = palloc(VARHDRSZ + FW_DIGEST_LEN);
+		bytea	   *query = palloc(VARHDRSZ + len);
+		char	   *checks = fw_risk_list(seen->checks);
+		Datum		values[12];
+		char		nulls[13] = "            ";
+
+		SET_VARSIZE(digest, VARHDRSZ + FW_DIGEST_LEN);
+		memcpy(VARDATA(digest), seen->key.digest, FW_DIGEST_LEN);
+		SET_VARSIZE(query, VARHDRSZ + len);
+		memcpy(VARDATA(query), seen->data, len);
+		values[0] = NameGetDatum(&seen->key.dbname);
+		values[1] = NameGetDatum(&seen->key.rolename);
+		values[2] = Int32GetDatum(seen->key.kind);
+		values[3] = PointerGetDatum(digest);
+		values[4] = Int32GetDatum(FW_ENCODING_VERSION);
+		values[5] = Int32GetDatum(PG_VERSION_NUM / 10000);
+		values[6] = Int32GetDatum(seen->encoding);
+		values[7] = PointerGetDatum(query);
+		values[8] = CStringGetTextDatum(seen->status == FW_PENDING ?
+										"pending" : "observed");
+		if (checks)
+			values[9] = CStringGetTextDatum(checks);
+		else
+			nulls[9] = 'n';
+		values[10] = texts(FW_SEEN_USES(seen));
+		values[11] = names(seen->roles, seen->nroles);
+		if (SPI_execute_with_args("INSERT INTO sql_firewall.statements AS s "
+								  "(dbname, rolename, kind, digest, "
+								  "fingerprint_version, pg_version, encoding, "
+								  "query, status, checks, uses, roles) "
+								  "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, "
+								  "coalesce(string_to_array($10, ', '), '{}'), "
+								  "$11, $12) "
+								  "ON CONFLICT (dbname, rolename, kind, digest, "
+								  "fingerprint_version, pg_version) DO UPDATE SET "
+								  "status = CASE WHEN excluded.status = 'pending' "
+								  "THEN 'pending' ELSE s.status END, "
+								  "checks = excluded.checks, uses = excluded.uses, "
+								  "roles = (ARRAY(SELECT DISTINCT r FROM "
+								  "unnest(s.roles || excluded.roles) r))[1:3], "
+								  "days = s.days + (s.last_seen < excluded.last_seen)::int, "
+								  "last_seen = greatest(s.last_seen, excluded.last_seen) "
+								  "WHERE s.status IN ('observed', 'pending')",
+								  12, types, values, nulls, false, 0) != SPI_OK_INSERT)
+			elog(ERROR, "sql_firewall could not save a statement");
+	}
+	/* the copies live in the transaction's memory: note them before it ends */
+	if (count > 0)
+	{
+		FwSeen	  **done = MemoryContextAlloc(old, count * sizeof(FwSeen *));
+		Size		size = offsetof(FwSeen, data);
+
+		for (int i = 0; i < count; i++)
+		{
+			done[i] = MemoryContextAlloc(old, size);
+			memcpy(done[i], copies[i], size);
+		}
+		end();
+		fw_store_saved_seen(done, count);
+		for (int i = 0; i < count; i++)
+			pfree(done[i]);
+		pfree(done);
+	}
+	else
+		end();
+	MemoryContextSwitchTo(old);
+
+	return count;
+}
+
+/*
+ * Keep the observed and pending rows within their limit, dropping first those
+ * seen on one day only, the longest ago.
+ */
+static void
+prune_seen(void)
+{
+	MemoryContext old = CurrentMemoryContext;
+	Oid			types[1] = {INT4OID};
+	Datum		values[1] = {Int32GetDatum(FW_MAX_SEEN_ROWS)};
+	uint64		dropped = 0;
+
+	begin();
+	if (table_exists())
+	{
+		if (SPI_execute_with_args("DELETE FROM sql_firewall.statements WHERE ctid IN "
+								  "(SELECT ctid FROM sql_firewall.statements "
+								  "WHERE status IN ('observed', 'pending') "
+								  "ORDER BY days > 1 DESC, last_seen DESC "
+								  "OFFSET $1)",
+								  1, types, values, NULL, false, 0) != SPI_OK_DELETE)
+			elog(ERROR, "sql_firewall could not limit the statements");
+		dropped = SPI_processed;
+	}
+	end();
+	MemoryContextSwitchTo(old);
+
+	if (dropped > 0)
+		ereport(LOG,
+				(errmsg("sql_firewall dropped %llu observed or pending statements",
+						(unsigned long long) dropped),
+				 errdetail("It keeps at most %d.", FW_MAX_SEEN_ROWS)));
+}
+
 /* Runs on a primary only.  If it fails, only learning is delayed. */
 void
 fw_saver_main(Datum arg)
@@ -424,6 +595,22 @@ fw_saver_main(Datum arg)
 				CHECK_FOR_INTERRUPTS();
 			while (save_objects())
 				CHECK_FOR_INTERRUPTS();
+			/* last, and not for long, so that a flood delays no learning */
+			{
+				int			batches = 0;
+				int			count;
+				bool		saved = false;
+
+				while (batches++ < 10 && (count = save_seen()) > 0)
+				{
+					saved = true;
+					CHECK_FOR_INTERRUPTS();
+					if (count < SAVE_BATCH)
+						break;
+				}
+				if (saved)
+					prune_seen();
+			}
 		}
 		nap();
 	}

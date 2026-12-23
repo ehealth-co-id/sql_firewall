@@ -77,7 +77,10 @@ typedef struct Statement
 	const char *source;
 	int			location;
 	int			len;
-	List	   *uses;			/* FwUse, when logged or learned */
+	List	   *uses;			/* FwUse, once collected */
+	const PlannedStmt *plan;	/* of an optimizable statement */
+	const List *functions;		/* that it calls */
+	bool		ddl;
 } Statement;
 
 /* What to remember about a statement once it has passed the other checks. */
@@ -85,7 +88,10 @@ typedef struct Record
 {
 	FwKey		key;
 	char	   *query;			/* NULL if there is nothing to record */
-	List	   *uses;			/* objects to learn */
+	FwStatus	status;			/* to learn, or observed or pending */
+	uint32		risks;
+	NameData	role;
+	List	   *uses;			/* of the statement, when learned or noted */
 } Record;
 
 /* Copy one statement out of its source string. */
@@ -227,6 +233,48 @@ log_decision(const char *decision, FwKind kind, const uint8 *digest,
 			 errhidecontext(true)));
 }
 
+/* Collect what the statement uses, once, to outlive its transaction. */
+static void
+collect_uses(Statement *statement)
+{
+	MemoryContext old;
+
+	if (statement->uses || !statement->plan)
+		return;
+	old = MemoryContextSwitchTo(PortalContext ? PortalContext :
+								CurrentMemoryContext);
+	statement->uses = fw_collect_uses(statement->plan, statement->functions);
+	MemoryContextSwitchTo(old);
+}
+
+/* Note a statement that has no rule; see fw_store_see(). */
+static void
+see(const Record *record, FwStatus status)
+{
+	char		uses[FW_USES_LEN];
+	int			len = 0;
+	ListCell   *lc;
+
+	foreach(lc, record->uses)
+	{
+		const FwUse *use = lfirst(lc);
+		const char *action = fw_action_name(use->action);
+		int			size = strlen(action) + strlen(use->name) + 2;
+
+		if (len + size >= FW_USES_LEN)
+			break;
+		len += sprintf(uses + len, "%s %s", action, use->name) + 1;
+	}
+	if (fw_store_see(&record->key, status, record->query,
+					 GetDatabaseEncoding(), record->risks, uses, len,
+					 &record->role) &&
+		status == FW_PENDING && fw_mode == FW_MODE_LEARNING)
+		ereport(LOG,
+				(errmsg("sql_firewall does not learn DDL into a rule set; it waits for approval: %s",
+						record->query),
+				 errhidestmt(true)));
+}
+
 /*
  * Decide about a statement before it runs; digest is NULL if it has none.
  * The text is copied only if there is no rule.  In learning and permissive
@@ -234,7 +282,7 @@ log_decision(const char *decision, FwKind kind, const uint8 *digest,
  */
 static void
 check_statement(FwKind kind, const uint8 *digest, uint32 risks,
-				const Statement *statement, Record *record)
+				Statement *statement, Record *record)
 {
 	MemoryContext old;
 	char	   *text;
@@ -261,7 +309,10 @@ check_statement(FwKind kind, const uint8 *digest, uint32 risks,
 	}
 
 	make_key(&record->key, kind, digest);
+	record->risks = risks;
 	/* learned whether or not the statement has or gets a rule */
+	if (fw_mode == FW_MODE_LEARNING || fw_log_decisions)
+		collect_uses(statement);
 	if (fw_mode == FW_MODE_LEARNING)
 		record->uses = statement->uses;
 	check = fw_store_check(&record->key);
@@ -284,10 +335,21 @@ check_statement(FwKind kind, const uint8 *digest, uint32 risks,
 		return;
 	}
 
+	namestrcpy(&record->role, GetUserNameFromId(GetUserId(), false));
+	collect_uses(statement);
+	record->uses = statement->uses;
+	record->status = fw_mode == FW_MODE_LEARNING ? FW_LEARNED : FW_OBSERVED;
+	/* DDL would reach every database and role of the set: a person decides */
+	if (fw_mode == FW_MODE_LEARNING && fw_rule_set[0] && statement->ddl)
+		record->status = FW_PENDING;
+
 	/* an enforced rejection never gets further, so note it now */
 	if (fw_mode == FW_MODE_ENFORCING)
-		fw_store_add_pending(&record->key, fw_normalize(text),
-							 GetDatabaseEncoding());
+	{
+		record->query = fw_normalize(text);
+		see(record, FW_PENDING);
+		record->query = NULL;
+	}
 	if (fw_mode != FW_MODE_LEARNING)
 		reject("no matching rule", kind, &record->key, text, risks);
 
@@ -309,8 +371,8 @@ remember(const Record *record)
 		const FwUse *use = lfirst(lc);
 		FwObjectKey key;
 
-		/* a standby can't write */
-		if (RecoveryInProgress())
+		/* only learning adds objects, and a standby can't write */
+		if (fw_mode != FW_MODE_LEARNING || RecoveryInProgress())
 			break;
 		fw_object_key(&key, &record->key, use->action, use->name);
 		if (!fw_store_learn_object(&key, use->name) &&
@@ -324,9 +386,10 @@ remember(const Record *record)
 		return;
 
 	/* a standby can't write rules */
-	if (fw_mode != FW_MODE_LEARNING || RecoveryInProgress())
-		fw_store_add_pending(&record->key, record->query,
-							 GetDatabaseEncoding());
+	if (record->status == FW_LEARNED && RecoveryInProgress())
+		see(record, FW_OBSERVED);
+	else if (record->status != FW_LEARNED)
+		see(record, record->status);
 	else if (!fw_store_learn(&record->key, record->query,
 							 GetDatabaseEncoding()) &&
 			 fw_store_full_warning_due())
@@ -397,16 +460,8 @@ check_query(QueryDesc *queryDesc, Record *record)
 	List	   *functions;
 	bool		known = fw_plan_fetch(pstmt, digest, &risks, &functions);
 
-	if (fw_log_decisions || fw_mode == FW_MODE_LEARNING)
-	{
-		/* has to outlive the statement's own transaction, like the query */
-		MemoryContext old = MemoryContextSwitchTo(PortalContext ? PortalContext :
-												  CurrentMemoryContext);
-
-		statement.uses = fw_collect_uses(pstmt, functions);
-		MemoryContextSwitchTo(old);
-	}
-
+	statement.plan = pstmt;
+	statement.functions = known ? functions : NIL;
 	check_statement(FW_KIND_QUERY, known ? digest : NULL, risks, &statement,
 					record);
 }
@@ -480,6 +535,7 @@ fw_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 												   statement_text(&statement),
 												   digest, &risks);
 
+		statement.ddl = GetCommandLogLevel(parsetree) == LOGSTMT_DDL;
 		check_statement(FW_KIND_UTILITY, known ? digest : NULL, risks,
 						&statement, &record);
 	}

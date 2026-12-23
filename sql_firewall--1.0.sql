@@ -5,9 +5,10 @@
 
 CREATE SCHEMA sql_firewall;
 
--- The approved rules.  Only the one in the database named by
--- sql_firewall.database is used; a worker copies it into shared memory.
-CREATE TABLE sql_firewall.rules (
+-- What is known about statements.  Only the table in the database named by
+-- sql_firewall.database is used; a worker copies the approved and refused rows
+-- into shared memory.  Columns other than status are evidence, not decisions.
+CREATE TABLE sql_firewall.statements (
     dbname name NOT NULL,
     rolename name NOT NULL,
     kind int NOT NULL CHECK (kind IN (0, 1)),
@@ -16,19 +17,46 @@ CREATE TABLE sql_firewall.rules (
     pg_version int NOT NULL,
     encoding int NOT NULL,
     query bytea NOT NULL,       -- for display only, in that encoding
+    status text NOT NULL
+        CHECK (status IN ('approved', 'observed', 'pending', 'refused')),
+    checks text[] NOT NULL DEFAULT '{}',    -- that fired
+    uses text[] NOT NULL DEFAULT '{}',      -- 'action name', see objects
+    roles name[] NOT NULL DEFAULT '{}',     -- some that ran it, at most 3
+    first_seen date NOT NULL DEFAULT (now() AT TIME ZONE 'UTC'),
+    last_seen date NOT NULL DEFAULT (now() AT TIME ZONE 'UTC'),
+    days int NOT NULL DEFAULT 1,            -- on which it was seen
+    approved_by name,                       -- NULL if it was learned
+    approved_at timestamptz,
     PRIMARY KEY (dbname, rolename, kind, digest, fingerprint_version, pg_version)
 );
-SELECT pg_catalog.pg_extension_config_dump('sql_firewall.rules', '');
+SELECT pg_catalog.pg_extension_config_dump('sql_firewall.statements', '');
 
 CREATE FUNCTION sql_firewall.rules_changed()
 RETURNS trigger
 AS 'MODULE_PATHNAME', 'sql_firewall_rules_changed'
 LANGUAGE C;
 
-CREATE TRIGGER changed
-    AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON sql_firewall.rules
-    FOR EACH STATEMENT EXECUTE FUNCTION sql_firewall.rules_changed();
-ALTER TABLE sql_firewall.rules ENABLE ALWAYS TRIGGER changed;
+-- Only approved and refused rows are loaded, so only they cause a reload.
+CREATE TRIGGER inserted
+    AFTER INSERT ON sql_firewall.statements FOR EACH ROW
+    WHEN (NEW.status IN ('approved', 'refused'))
+    EXECUTE FUNCTION sql_firewall.rules_changed();
+CREATE TRIGGER updated
+    AFTER UPDATE ON sql_firewall.statements FOR EACH ROW
+    WHEN (OLD.status IN ('approved', 'refused') OR
+          NEW.status IN ('approved', 'refused'))
+    EXECUTE FUNCTION sql_firewall.rules_changed();
+CREATE TRIGGER deleted
+    AFTER DELETE ON sql_firewall.statements FOR EACH ROW
+    WHEN (OLD.status IN ('approved', 'refused'))
+    EXECUTE FUNCTION sql_firewall.rules_changed();
+CREATE TRIGGER emptied
+    AFTER TRUNCATE ON sql_firewall.statements FOR EACH STATEMENT
+    EXECUTE FUNCTION sql_firewall.rules_changed();
+ALTER TABLE sql_firewall.statements ENABLE ALWAYS TRIGGER inserted;
+ALTER TABLE sql_firewall.statements ENABLE ALWAYS TRIGGER updated;
+ALTER TABLE sql_firewall.statements ENABLE ALWAYS TRIGGER deleted;
+ALTER TABLE sql_firewall.statements ENABLE ALWAYS TRIGGER emptied;
 
 -- The tables, with what is done to them, and the functions that each database
 -- and role, or rule set, is known to use.  Learned in learning mode; may be

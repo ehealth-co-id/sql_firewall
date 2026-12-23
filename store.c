@@ -3,9 +3,10 @@
  * store.c
  *		Rules in shared memory.
  *
- * Lookups read only this.  Approved rules are a copy of the table, loaded by
- * the worker in worker.c.  Learned rules wait here to be saved to it, and
- * pending rules (statements that were rejected) exist here only.
+ * Lookups read only this.  Approved and refused rules are a copy of the table,
+ * loaded by the worker in worker.c, and learned rules wait here to be saved to
+ * it.  Statements without a rule, observed or pending, are kept apart, so that
+ * they can never take the room of rules.  They too are saved to the table.
  *
  * Copyright (c) 2026, eHealth.co.id (Aksara Digital Indonesia, PT)
  * Copyright (c) 2015, Uptime Technologies, LLC
@@ -26,9 +27,11 @@
 
 typedef struct FwShared
 {
-	LWLock	   *lock;			/* protects the hash table and the counts */
-	int			count[3];		/* entries of each FwStatus */
+	LWLock	   *lock;			/* protects the hash tables and the counts */
+	int			count[FW_REFUSED + 1];	/* rules of each FwStatus */
 	int			unsaved;		/* learned entries not yet inserted */
+	int			seen;			/* entries of fw_seen */
+	int			unsaved_seen;
 	int			objects;		/* entries of fw_objects */
 	int			unsaved_objects;
 	pg_atomic_uint64 synced;	/* when the rules were last current; 0 never */
@@ -40,6 +43,7 @@ typedef struct FwShared
 static FwShared *fw = NULL;
 static HTAB *fw_rules = NULL;
 static HTAB *fw_objects = NULL;
+static HTAB *fw_seen = NULL;
 
 typedef struct ObjectEntry
 {
@@ -56,10 +60,16 @@ entry_size(void)
 	return MAXALIGN(offsetof(FwEntry, query) + fw_query_size);
 }
 
+static Size
+seen_size(void)
+{
+	return MAXALIGN(offsetof(FwSeen, data) + fw_query_size + FW_USES_LEN);
+}
+
 static long
 table_size(void)
 {
-	return (long) fw_max_rules + FW_MAX_PENDING;
+	return fw_max_rules;
 }
 
 void
@@ -70,6 +80,7 @@ fw_store_shmem_request(void)
 													   entry_size())));
 	RequestAddinShmemSpace(hash_estimate_size(FW_MAX_OBJECTS,
 											  sizeof(ObjectEntry)));
+	RequestAddinShmemSpace(hash_estimate_size(FW_MAX_SEEN, seen_size()));
 	RequestNamedLWLockTranche("sql_firewall", 1);
 }
 
@@ -106,6 +117,13 @@ fw_store_shmem_startup(void)
 							   FW_MAX_OBJECTS,
 #endif
 							   &info, HASH_ELEM | HASH_BLOBS);
+	info.keysize = sizeof(FwKey);
+	info.entrysize = seen_size();
+	fw_seen = ShmemInitHash("sql_firewall statements", FW_MAX_SEEN,
+#if PG_VERSION_NUM < 190000
+							FW_MAX_SEEN,
+#endif
+							&info, HASH_ELEM | HASH_BLOBS);
 
 	LWLockRelease(AddinShmemInitLock);
 }
@@ -144,37 +162,63 @@ set_status(FwEntry *entry, FwStatus status)
 		fw->unsaved++;
 }
 
+static void
+remove_seen(FwSeen *seen)
+{
+	if (!seen->saved)
+		fw->unsaved_seen--;
+	fw->seen--;
+	hash_search(fw_seen, &seen->key, HASH_REMOVE, NULL);
+}
+
+/* A statement that has a rule is no longer one without. */
 static FwEntry *
 new_entry(const FwKey *key, FwStatus status, const char *query, int len,
 		  int encoding)
 {
 	bool		found;
 	FwEntry    *entry = hash_search(fw_rules, key, HASH_ENTER, &found);
+	FwSeen	   *seen = hash_search(fw_seen, key, HASH_FIND, NULL);
 
 	Assert(!found);
-	entry->status = FW_PENDING;
+	entry->status = status;
 	entry->saved = false;
 	entry->seen = false;
 	pg_atomic_init_u64(&entry->calls, 0);
-	fw->count[FW_PENDING]++;
-	set_status(entry, status);
+	fw->count[status]++;
+	if (status == FW_LEARNED)
+		fw->unsaved++;
 	set_text(entry, query, len, encoding);
+	if (seen)
+	{
+		pg_atomic_write_u64(&entry->calls, pg_atomic_read_u64(&seen->calls));
+		remove_seen(seen);
+	}
 	return entry;
 }
 
 static void
 remove_entry(FwEntry *entry)
 {
-	set_status(entry, FW_PENDING);
-	fw->count[FW_PENDING]--;
+	if (entry->status == FW_LEARNED && !entry->saved)
+		fw->unsaved--;
+	fw->count[entry->status]--;
 	hash_search(fw_rules, &entry->key, HASH_REMOVE, NULL);
 }
 
-/* Room for one more approved or learned rule? */
+/* Room for one more rule? */
 static bool
 is_full(void)
 {
-	return fw->count[FW_APPROVED] + fw->count[FW_LEARNED] >= fw_max_rules;
+	return fw->count[FW_APPROVED] + fw->count[FW_LEARNED] +
+		fw->count[FW_REFUSED] >= fw_max_rules;
+}
+
+/* Is this a copy of a row, which only loading may change or remove? */
+static bool
+is_loaded(FwStatus status)
+{
+	return status == FW_APPROVED || status == FW_REFUSED;
 }
 
 /* ---------------- lookups and changes ---------------- */
@@ -205,11 +249,19 @@ fw_store_check(const FwKey *key)
 	return result;
 }
 
-/* Copy the text of a rule of any status. */
+/*
+ * Copy a statement of any status.  uses, of FW_USES_LEN bytes, and *checks are
+ * set only for one without a rule; otherwise they come out empty.
+ */
 bool
-fw_store_find(const FwKey *key, char **query, int *encoding)
+fw_store_find(const FwKey *key, char **query, int *encoding, uint32 *checks,
+			  char *uses)
 {
 	FwEntry    *entry;
+	FwSeen	   *seen = NULL;
+
+	*checks = 0;
+	memset(uses, 0, FW_USES_LEN);
 
 	LWLockAcquire(fw->lock, LW_SHARED);
 	entry = hash_search(fw_rules, key, HASH_FIND, NULL);
@@ -218,21 +270,26 @@ fw_store_find(const FwKey *key, char **query, int *encoding)
 		*query = pstrdup(entry->query);
 		*encoding = entry->encoding;
 	}
+	else if ((seen = hash_search(fw_seen, key, HASH_FIND, NULL)))
+	{
+		*query = pstrdup(seen->data);
+		*encoding = seen->encoding;
+		*checks = seen->checks;
+		memcpy(uses, FW_SEEN_USES(seen), FW_USES_LEN);
+	}
 	LWLockRelease(fw->lock);
 
-	return entry != NULL;
+	return entry != NULL || seen != NULL;
 }
 
 /* Is there room to approve this rule? */
 bool
 fw_store_has_room(const FwKey *key)
 {
-	FwEntry    *entry;
 	bool		room;
 
 	LWLockAcquire(fw->lock, LW_SHARED);
-	entry = hash_search(fw_rules, key, HASH_FIND, NULL);
-	room = (entry && entry->status != FW_PENDING) || !is_full();
+	room = hash_search(fw_rules, key, HASH_FIND, NULL) != NULL || !is_full();
 	LWLockRelease(fw->lock);
 
 	return room;
@@ -240,7 +297,8 @@ fw_store_has_room(const FwKey *key)
 
 /*
  * Queue a rule for saving.  Returns false if there is no room.  A rule learned
- * again before it has been loaded is saved again, in case its row is gone.
+ * again before it has been loaded is saved again, in case its row is gone.  A
+ * refused one is not learned.
  */
 bool
 fw_store_learn(const FwKey *key, const char *query, int encoding)
@@ -250,14 +308,12 @@ fw_store_learn(const FwKey *key, const char *query, int encoding)
 
 	LWLockAcquire(fw->lock, LW_EXCLUSIVE);
 	entry = hash_search(fw_rules, key, HASH_FIND, NULL);
-	if (entry && entry->status == FW_APPROVED)
+	if (entry && is_loaded(entry->status))
 		;
-	else if (entry && entry->status == FW_LEARNED)
+	else if (entry)
 		set_status(entry, FW_LEARNED);
 	else if (is_full())
 		room = false;
-	else if (entry)
-		set_status(entry, FW_LEARNED);
 	else
 		new_entry(key, FW_LEARNED, query, strlen(query), encoding);
 	LWLockRelease(fw->lock);
@@ -265,36 +321,195 @@ fw_store_learn(const FwKey *key, const char *query, int encoding)
 	return room;
 }
 
-/* Remember a rejected statement, if there is room. */
+/* ---------------- statements without a rule ---------------- */
+
+static bool
+has_role(const FwSeen *seen, const NameData *role)
+{
+	for (int i = 0; i < seen->nroles; i++)
+		if (strcmp(NameStr(seen->roles[i]), NameStr(*role)) == 0)
+			return true;
+	return false;
+}
+
+/* Would noting this again change anything but the count of calls? */
+static bool
+is_news(const FwSeen *seen, FwStatus status, int32 day, const NameData *role)
+{
+	return seen->day != day ||
+		(status == FW_PENDING && seen->status == FW_OBSERVED) ||
+		(seen->nroles < FW_MAX_ROLES && !has_role(seen, role));
+}
+
+/* Make room by forgetting one that the table has.  Returns false if none. */
+static bool
+evict_seen(void)
+{
+	HASH_SEQ_STATUS seq;
+	FwSeen	   *seen;
+
+	hash_seq_init(&seq, fw_seen);
+	while ((seen = hash_seq_search(&seq)) != NULL)
+		if (seen->saved)
+		{
+			hash_seq_term(&seq);
+			remove_seen(seen);
+			return true;
+		}
+	return false;
+}
+
+/*
+ * Note a statement that ran without a rule, or was rejected.  Returns true if
+ * it was not in shared memory yet.
+ */
+bool
+fw_store_see(const FwKey *key, FwStatus status, const char *query,
+			 int encoding, uint32 checks, const char *uses, int uses_len,
+			 const NameData *role)
+{
+	int32		day = (int32) (GetCurrentTimestamp() / USECS_PER_DAY);
+	FwSeen	   *seen;
+	bool		found;
+	bool		done = false;
+	bool		is_new = false;
+
+	Assert(status == FW_OBSERVED || status == FW_PENDING);
+	Assert(uses_len < FW_USES_LEN);
+
+	/* mostly there is nothing new, which needs no exclusive lock */
+	LWLockAcquire(fw->lock, LW_SHARED);
+	if (hash_search(fw_rules, key, HASH_FIND, NULL))
+		done = true;
+	else if ((seen = hash_search(fw_seen, key, HASH_FIND, NULL)) &&
+			 !is_news(seen, status, day, role))
+	{
+		pg_atomic_fetch_add_u64(&seen->calls, 1);
+		done = true;
+	}
+	LWLockRelease(fw->lock);
+	if (done)
+		return false;
+
+	LWLockAcquire(fw->lock, LW_EXCLUSIVE);
+	if (hash_search(fw_rules, key, HASH_FIND, NULL) == NULL)
+	{
+		seen = hash_search(fw_seen, key, HASH_FIND, NULL);
+		if (!seen && (fw->seen < FW_MAX_SEEN || evict_seen()))
+		{
+			int			len = pg_encoding_mbcliplen(encoding, query,
+													strlen(query),
+													fw_query_size - 1);
+
+			seen = hash_search(fw_seen, key, HASH_ENTER, &found);
+			seen->status = status;
+			seen->saved = false;
+			seen->day = day;
+			seen->nroles = 0;
+			pg_atomic_init_u64(&seen->calls, 0);
+			seen->encoding = encoding;
+			memcpy(seen->data, query, len);
+			seen->data[len] = '\0';
+			fw->seen++;
+			fw->unsaved_seen++;
+			is_new = true;
+		}
+		if (seen)
+		{
+			if (!is_new && is_news(seen, status, day, role) && seen->saved)
+			{
+				seen->saved = false;
+				fw->unsaved_seen++;
+			}
+			if (status == FW_PENDING)
+				seen->status = FW_PENDING;
+			seen->day = day;
+			seen->checks = checks;
+			if (seen->nroles < FW_MAX_ROLES && !has_role(seen, role))
+				seen->roles[seen->nroles++] = *role;
+			memset(FW_SEEN_USES(seen), 0, FW_USES_LEN);
+			memcpy(FW_SEEN_USES(seen), uses, uses_len);
+			pg_atomic_fetch_add_u64(&seen->calls, 1);
+		}
+	}
+	LWLockRelease(fw->lock);
+
+	return is_new;
+}
+
+/* Copy up to limit statements that need saving. */
+int
+fw_store_unsaved_seen(FwSeen **copies, int limit)
+{
+	HASH_SEQ_STATUS seq;
+	FwSeen	   *seen;
+	int			n = 0;
+
+	LWLockAcquire(fw->lock, LW_SHARED);
+	hash_seq_init(&seq, fw_seen);
+	while ((seen = hash_seq_search(&seq)) != NULL)
+	{
+		if (seen->saved)
+			continue;
+		copies[n] = palloc(seen_size());
+		memcpy(copies[n], seen, seen_size());
+		if (++n == limit)
+		{
+			hash_seq_term(&seq);
+			break;
+		}
+	}
+	LWLockRelease(fw->lock);
+
+	return n;
+}
+
+/* They have been committed to the table, unless there is news since. */
 void
-fw_store_add_pending(const FwKey *key, const char *query, int encoding)
+fw_store_saved_seen(FwSeen *const *copies, int count)
 {
 	LWLockAcquire(fw->lock, LW_EXCLUSIVE);
-	if (fw->count[FW_PENDING] < FW_MAX_PENDING &&
-		hash_search(fw_rules, key, HASH_FIND, NULL) == NULL)
-		pg_atomic_write_u64(&new_entry(key, FW_PENDING, query, strlen(query),
-									   encoding)->calls, 1);
+	for (int i = 0; i < count; i++)
+	{
+		const FwSeen *copy = copies[i];
+		FwSeen	   *seen = hash_search(fw_seen, &copy->key, HASH_FIND, NULL);
+
+		if (seen && !seen->saved && seen->status == copy->status &&
+			seen->day == copy->day && seen->nroles == copy->nroles)
+		{
+			seen->saved = true;
+			fw->unsaved_seen--;
+		}
+	}
 	LWLockRelease(fw->lock);
 }
 
 /*
- * Forget a pending or learned rule, or with key NULL all of them.  Approved
- * rules are removed only by loading.  Returns true if anything was forgotten.
+ * Forget a statement, or with key NULL all of them, except what is loaded from
+ * the table.  Returns true if anything was forgotten.
  */
 bool
 fw_store_forget(const FwKey *key)
 {
 	HASH_SEQ_STATUS seq;
 	FwEntry    *entry;
+	FwSeen	   *seen;
 	bool		forgot = false;
 
 	LWLockAcquire(fw->lock, LW_EXCLUSIVE);
 	hash_seq_init(&seq, fw_rules);
 	while ((entry = hash_seq_search(&seq)) != NULL)
-		if (entry->status != FW_APPROVED &&
+		if (!is_loaded(entry->status) &&
 			(!key || memcmp(key, &entry->key, sizeof(FwKey)) == 0))
 		{
 			remove_entry(entry);
+			forgot = true;
+		}
+	hash_seq_init(&seq, fw_seen);
+	while ((seen = hash_seq_search(&seq)) != NULL)
+		if (!key || memcmp(key, &seen->key, sizeof(FwKey)) == 0)
+		{
+			remove_seen(seen);
 			forgot = true;
 		}
 	LWLockRelease(fw->lock);
@@ -310,7 +525,8 @@ fw_store_has_unsaved(void)
 	bool		result;
 
 	LWLockAcquire(fw->lock, LW_SHARED);
-	result = fw->unsaved > 0 || fw->unsaved_objects > 0;
+	result = fw->unsaved > 0 || fw->unsaved_objects > 0 ||
+		fw->unsaved_seen > 0;
 	LWLockRelease(fw->lock);
 
 	return result;
@@ -365,8 +581,8 @@ fw_store_saved(const FwRule *rules, int count)
 }
 
 /*
- * Make the approved rules those of the table.  Call counts, pending and learned
- * rules are kept.  Returns the number of rules that did not fit.
+ * Make the approved and refused rules those of the table.  Call counts and
+ * learned rules are kept.  Returns the number of rules that did not fit.
  */
 uint32
 fw_store_load(const FwRule *rules, uint64 count)
@@ -386,25 +602,26 @@ fw_store_load(const FwRule *rules, uint64 count)
 			entry->seen = true;
 	hash_seq_init(&seq, fw_rules);
 	while ((entry = hash_seq_search(&seq)) != NULL)
-		if (entry->status == FW_APPROVED && !entry->seen)
+		if (is_loaded(entry->status) && !entry->seen)
 			remove_entry(entry);
 
 	for (uint64 i = 0; i < count; i++)
 	{
 		const FwRule *rule = &rules[i];
+		FwStatus	status = rule->refused ? FW_REFUSED : FW_APPROVED;
 
 		entry = hash_search(fw_rules, &rule->key, HASH_FIND, NULL);
-		if ((!entry || entry->status == FW_PENDING) && is_full())
+		if (!entry && is_full())
 		{
 			dropped++;
 			continue;
 		}
 		if (!entry)
-			new_entry(&rule->key, FW_APPROVED, rule->query, rule->query_len,
+			new_entry(&rule->key, status, rule->query, rule->query_len,
 					  rule->encoding);
 		else
 		{
-			set_status(entry, FW_APPROVED);
+			set_status(entry, status);
 			set_text(entry, rule->query, rule->query_len, rule->encoding);
 		}
 	}
@@ -588,15 +805,24 @@ fw_store_synced(void)
 
 /* The callback runs with the lock held. */
 void
-fw_store_foreach(void (*callback) (FwEntry *entry, void *arg), void *arg)
+fw_store_foreach(void (*callback) (const FwKey *key, FwStatus status,
+								   const char *query, int encoding,
+								   uint64 calls, void *arg),
+				 void *arg)
 {
 	HASH_SEQ_STATUS seq;
 	FwEntry    *entry;
+	FwSeen	   *seen;
 
 	LWLockAcquire(fw->lock, LW_SHARED);
 	hash_seq_init(&seq, fw_rules);
 	while ((entry = hash_seq_search(&seq)) != NULL)
-		callback(entry, arg);
+		callback(&entry->key, entry->status, entry->query, entry->encoding,
+				 pg_atomic_read_u64(&entry->calls), arg);
+	hash_seq_init(&seq, fw_seen);
+	while ((seen = hash_seq_search(&seq)) != NULL)
+		callback(&seen->key, seen->status, seen->data, seen->encoding,
+				 pg_atomic_read_u64(&seen->calls), arg);
 	LWLockRelease(fw->lock);
 }
 

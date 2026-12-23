@@ -25,11 +25,18 @@ settle() {
 	for _ in $(seq 1 100); do
 		[ "$(PGOPTIONS='-c sql_firewall.firewall=disabled' psql -X -q -At -d postgres "$@" -c "
 			WITH m AS (SELECT dbname, rolename, digest, status FROM sql_firewall.sql_firewall_statements),
-			     t AS (SELECT dbname, rolename, digest FROM sql_firewall.rules
+			     r AS (SELECT dbname, rolename, digest, status FROM sql_firewall.statements
 			           WHERE pg_version = current_setting('server_version_num')::int / 10000),
+			     t AS (SELECT dbname, rolename, digest FROM r WHERE status = 'approved'),
 			     a AS (SELECT dbname, rolename, digest FROM m WHERE status = 'approved')
 			SELECT NOT EXISTS (SELECT FROM m WHERE status = 'learned')
-			   AND NOT EXISTS ((TABLE a EXCEPT TABLE t) UNION ALL (TABLE t EXCEPT TABLE a))" 2>/dev/null)" = t ] && return
+			   AND NOT EXISTS ((TABLE a EXCEPT TABLE t) UNION ALL (TABLE t EXCEPT TABLE a))
+			   AND (pg_is_in_recovery() OR NOT EXISTS (
+			        (SELECT dbname, rolename, digest FROM m WHERE status = 'observed'
+			         EXCEPT SELECT dbname, rolename, digest FROM r)
+			        UNION ALL
+			        (SELECT dbname, rolename, digest FROM m WHERE status = 'pending'
+			         EXCEPT SELECT dbname, rolename, digest FROM r WHERE status = 'pending')))" 2>/dev/null)" = t ] && return
 		sleep 0.1
 	done
 	echo '     (rules did not settle)'
@@ -37,9 +44,16 @@ settle() {
 mode() {
 	settle
 	echo "sql_firewall.firewall = '$1'" > "$PGDATA/mode.conf"
+	loaded=$(load_time)
 	pg_ctl reload -s
-	sleep 1
+	# until new sessions see the new configuration
+	for _ in $(seq 1 100); do
+		[ "$(load_time)" != "$loaded" ] && return
+		sleep 0.05
+	done
+	echo '     (configuration was not reloaded)'
 }
+load_time() { PGOPTIONS='-c sql_firewall.firewall=disabled' psql -X -q -At -d postgres -c 'SELECT pg_conf_load_time()' 2>&1; }
 restart() { pg_ctl restart -s -w -l /tmp/server.log -m fast; }
 
 initdb -A trust -E UTF8 >/dev/null
@@ -229,13 +243,13 @@ equals 'a deletion survives a crash' "$(rule approved "$q")" 0
 mode enforcing
 blocked 'a deleted rule is blocked' -U app -c "$q"
 mode learning
-equals 'the firewall does not learn its own SQL' "$(off -c 'SELECT 1' >/dev/null; sql -c "SELECT sql_firewall_delete('postgres', 'nobody', decode(repeat('00', 32), 'hex'))" >/dev/null; settle; sql -c "SELECT count(*) FROM sql_firewall.sql_firewall_statements WHERE query LIKE '%sql_firewall.rules%'")" 0
+equals 'the firewall does not learn its own SQL' "$(off -c 'SELECT 1' >/dev/null; sql -c "SELECT sql_firewall_delete('postgres', 'nobody', decode(repeat('00', 32), 'hex'))" >/dev/null; settle; sql -c "SELECT count(*) FROM sql_firewall.sql_firewall_statements WHERE query LIKE '%sql_firewall.statements%'")" 0
 
 # A row made for another version is ignored, and the statement learned again.
 sql -U app -c "$q" >/dev/null
 mode disabled
 rule approved "$q" >/dev/null
-sql -c "UPDATE sql_firewall.rules SET pg_version = 1 WHERE convert_from(query, 'UTF8') = '$q'" >/dev/null
+sql -c "UPDATE sql_firewall.statements SET pg_version = 1 WHERE convert_from(query, 'UTF8') = '$q'" >/dev/null
 mode enforcing
 blocked 'another version: ignored' -U app -c "$q"
 if grep -q 'ignores 1 rules made for another version' /tmp/server.log; then ok 'another version: reported'
@@ -264,7 +278,7 @@ then ok 'LATIN1: allowed'; else not_ok 'LATIN1: allowed' 'blocked'; fi
 
 # A writer that holds the table delays learning, and nothing else.
 mode learning
-(echo 'BEGIN; LOCK sql_firewall.rules IN EXCLUSIVE MODE;'; sleep 14; echo 'COMMIT;') |
+(echo 'BEGIN; LOCK sql_firewall.statements IN EXCLUSIVE MODE;'; sleep 14; echo 'COMMIT;') |
 	PGOPTIONS='-c sql_firewall.firewall=disabled' psql -X -q >/dev/null &
 sleep 1
 sql -U app -c 'SELECT id, id FROM public_data' >/dev/null
@@ -292,12 +306,12 @@ mode learning
 (seq 2001 2200 | sed 's/.*/SET work_mem = &;/' | sql -U app >/dev/null)
 sql -c 'SELECT sql_firewall_reset()' >/dev/null
 sleep 3
-equals 'reset during learning: nothing comes back' "$(sql -c "SELECT count(*) FROM sql_firewall.rules WHERE convert_from(query, 'UTF8') LIKE 'SET work_mem%'")" 0
+equals 'reset during learning: nothing comes back' "$(sql -c "SELECT count(*) FROM sql_firewall.statements WHERE convert_from(query, 'UTF8') LIKE 'SET work_mem%'")" 0
 
 # Rules are in pg_dump.
 sql -U app -c "$q" >/dev/null
 mode disabled
-if pg_dump postgres | grep -q '^COPY sql_firewall.rules '; then ok 'pg_dump includes the rules'
+if pg_dump postgres | grep -q '^COPY sql_firewall.statements '; then ok 'pg_dump includes the rules'
 else not_ok 'pg_dump includes the rules' 'no COPY'; fi
 
 # A standby gets the rules with the table.
@@ -357,7 +371,7 @@ sleep 1
 q3='SELECT v, id FROM public_data'
 on_standby -U app -c "$q3" >/dev/null
 settle -p 5433
-equals 'promoted standby: learns' "$(PGOPTIONS='-c sql_firewall.firewall=disabled' on_standby -c "SELECT count(*) FROM sql_firewall.rules WHERE convert_from(query, 'UTF8') = '$q3'")" 1
+equals 'promoted standby: learns' "$(PGOPTIONS='-c sql_firewall.firewall=disabled' on_standby -c "SELECT count(*) FROM sql_firewall.statements WHERE convert_from(query, 'UTF8') = '$q3'")" 1
 pg_ctl -D "$standby" stop -s -m fast
 
 # A standby without the library keeps replicating.
@@ -419,7 +433,7 @@ SQL
 }
 mode learning
 family | while read -r q; do sql -d t1 -U ten1 -c "$q" >/dev/null; done
-equals 'rule set: stored under its name and no role' "$(settle; sql -c "SELECT count(DISTINCT (dbname, rolename)) || ' ' || min(dbname) || '/' || min(rolename) FROM sql_firewall.rules WHERE dbname IN ('family', 't1')")" '1 family/'
+equals 'rule set: stored under its name and no role' "$(settle; sql -c "SELECT count(DISTINCT (dbname, rolename)) || ' ' || min(dbname) || '/' || min(rolename) FROM sql_firewall.statements WHERE dbname IN ('family', 't1')")" '1 family/'
 mode enforcing
 family >"$PGDATA/family"
 while read -r q; do allowed "rule set, other tenant: $q" -d t2 -U ten2 -c "$q"; done <"$PGDATA/family"
@@ -600,6 +614,8 @@ echo "sql_firewall.firewall = 'disabled'" > "$PGDATA/mode.conf"
 pg_ctl reload -s
 sleep 1
 sql -c 'CREATE EXTENSION sql_firewall' >/dev/null
+# shared memory still holds what was seen for the dropped table
+sql -c 'SELECT sql_firewall_reset()' >/dev/null
 
 # Risk flags are logged; they don't decide anything.
 mode disabled
@@ -697,6 +713,75 @@ equals 'risk: rejection logs it' "$(tail -n +$((lines + 1)) /tmp/server.log | gr
 mode disabled
 
 equals 'objects: forgotten by a reset' "$(sql -c 'SELECT sql_firewall_reset()' -c 'SELECT count(*) FROM sql_firewall.objects' | tail -1)" 0
+
+# Statements without a rule are kept in the table, as evidence for a person.
+mode disabled
+sql -c 'CREATE TABLE seen (id int, v text)' -c 'GRANT ALL ON seen TO app' >/dev/null
+# row COLUMNS QUERY
+row() { settle; off -c "SELECT $1 FROM sql_firewall.statements WHERE convert_from(query, 'UTF8') = '$2'"; }
+s1='SELECT v FROM seen'
+mode permissive
+sql -U app -c "$s1" >/dev/null
+equals 'seen: observed' "$(row "concat_ws(' ', status, rolename, roles::text, days, uses::text)" "$s1")" \
+	'observed app {app} 1 {"select public.seen"}'
+mode disabled
+sql -c 'UPDATE sql_firewall.statements SET last_seen = last_seen - 1' >/dev/null
+restart
+mode permissive
+sql -U app -c "$s1" >/dev/null
+sleep 2
+equals 'seen: another day counts' "$(row days "$s1")" 2
+mode enforcing
+blocked 'seen: observed is not allowed' -U app -c "$s1"
+equals 'seen: a rejection is pending' "$(row status "$s1")" pending
+mode disabled
+restart
+equals 'seen: approved after a restart' "$(sql -c "SELECT sql_firewall_approve(dbname, rolename, digest) FROM sql_firewall.statements WHERE status = 'pending'")" t
+equals 'seen: approval records who' "$(row "concat_ws(' ', status, approved_by)" "$s1")" 'approved postgres'
+equals 'seen: approval adds objects' "$(sql -c 'SELECT action, name FROM sql_firewall.objects')" 'select|public.seen'
+mode enforcing
+allowed 'seen: allowed once approved' -U app -c "$s1"
+s2='SELECT id FROM seen'
+mode permissive
+sql -U app -c "$s2" >/dev/null
+mode learning
+sql -U app -c "$s2" >/dev/null
+equals 'seen: observed, then learned' "$(row status "$s2")" approved
+mode disabled
+sql -c "UPDATE sql_firewall.statements SET status = 'refused' WHERE convert_from(query, 'UTF8') = '$s2'" >/dev/null
+sleep 2
+mode enforcing
+blocked 'refused: blocked' -U app -c "$s2"
+mode learning
+sql -U app -c "$s2" >/dev/null
+sleep 2
+equals 'refused: not learned again' "$(row status "$s2")" refused
+mode disabled
+equals 'refused: a person can approve it' "$(change approve "$s2")" t
+# DDL would reach every database and role of a rule set.
+ddl='CREATE TEMP TABLE d (id int)'
+mode learning
+sql -d t1 -U ten1 -c "$ddl" >/dev/null
+equals 'ddl: a rule set waits for a person' "$(row "concat_ws(' ', status, dbname, roles::text)" "$ddl")" 'pending family {ten1}'
+ddl2='CREATE TEMP TABLE d2 (id int)'
+sql -U app -c "$ddl2" >/dev/null
+equals 'ddl: a role of its own learns it' "$(row status "$ddl2")" approved
+# Evidence is limited, and never takes the room of rules.
+mode disabled
+sql -c "INSERT INTO sql_firewall.statements (dbname, rolename, kind, digest,
+		fingerprint_version, pg_version, encoding, query, status, last_seen)
+	SELECT 'flood', 'x', 0, sha256(i::text::bytea), 2,
+		current_setting('server_version_num')::int / 10000, 6, 'q', 'pending', current_date - 9
+	FROM generate_series(1, 10010) i" >/dev/null
+before=$(approved)
+mode permissive
+sql -U app -c 'SELECT id, v FROM seen' >/dev/null
+sleep 3
+equals 'flood: limited' "$(off -c "SELECT count(*) FROM sql_firewall.statements WHERE status IN ('observed', 'pending')")" 10000
+mode disabled
+equals 'flood: rules kept' "$(approved)" "$before"
+mode disabled
+sql -c 'SELECT sql_firewall_reset()' >/dev/null
 
 # emergency_off wins over a role's own mode, in sessions already open.
 sql -c 'CREATE ROLE strict LOGIN' -c 'ALTER ROLE strict SET sql_firewall.firewall = enforcing' >/dev/null

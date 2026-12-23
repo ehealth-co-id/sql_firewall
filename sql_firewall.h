@@ -24,7 +24,12 @@
 /* Change this whenever fingerprint.c encodes the same statement differently. */
 #define FW_ENCODING_VERSION	2
 
-#define FW_MAX_PENDING	500
+/* observed and pending statements kept in shared memory, and in the table */
+#define FW_MAX_SEEN		1000
+#define FW_MAX_SEEN_ROWS 10000
+/* bytes kept of what one of them uses; what does not fit is left out */
+#define FW_USES_LEN		1024
+#define FW_MAX_ROLES	3
 #define FW_MAX_OBJECTS	20000	/* known tables and functions */
 /* a quoted, qualified name in UTF-8 */
 #define FW_OBJECT_NAME_LEN	264
@@ -67,9 +72,11 @@ typedef struct FwKey
 
 typedef enum FwStatus
 {
-	FW_PENDING,					/* rejected; in memory only */
-	FW_LEARNED,					/* to be saved to the table */
-	FW_APPROVED					/* in the table */
+	FW_OBSERVED,				/* ran without a rule */
+	FW_PENDING,					/* rejected, waiting for a person */
+	FW_LEARNED,					/* to be saved to the table as approved */
+	FW_APPROVED,				/* approved in the table */
+	FW_REFUSED					/* refused in the table */
 } FwStatus;
 
 typedef struct FwEntry
@@ -83,6 +90,27 @@ typedef struct FwEntry
 	char		query[FLEXIBLE_ARRAY_MEMBER];	/* for display only */
 } FwEntry;
 
+/*
+ * A statement without a rule: observed or pending.  Never allows anything.
+ * data holds the text, fw_query_size bytes, and then what it uses, as
+ * "action name" strings ended by an empty one.
+ */
+typedef struct FwSeen
+{
+	FwKey		key;			/* must be first */
+	FwStatus	status;
+	bool		saved;			/* the table has what is here */
+	uint32		checks;			/* FW_RISK_* */
+	int32		day;			/* last seen, days in UTC */
+	int			nroles;
+	NameData	roles[FW_MAX_ROLES];	/* who ran it */
+	pg_atomic_uint64 calls;
+	int			encoding;		/* encoding of the text */
+	char		data[FLEXIBLE_ARRAY_MEMBER];
+} FwSeen;
+
+#define FW_SEEN_USES(seen) ((seen)->data + fw_query_size)
+
 typedef enum FwCheck
 {
 	FW_ALLOWED,
@@ -94,6 +122,7 @@ typedef enum FwCheck
 typedef struct FwRule
 {
 	FwKey		key;
+	bool		refused;
 	int			encoding;
 	const char *query;
 	int			query_len;
@@ -148,11 +177,15 @@ extern void fw_store_shmem_request(void);
 extern void fw_store_shmem_startup(void);
 extern void fw_require_loaded(void);
 extern FwCheck fw_store_check(const FwKey *key);
-extern bool fw_store_find(const FwKey *key, char **query, int *encoding);
+extern bool fw_store_find(const FwKey *key, char **query, int *encoding,
+						  uint32 *checks, char *uses);
 extern bool fw_store_has_room(const FwKey *key);
 extern bool fw_store_learn(const FwKey *key, const char *query, int encoding);
-extern void fw_store_add_pending(const FwKey *key, const char *query,
-								 int encoding);
+extern bool fw_store_see(const FwKey *key, FwStatus status, const char *query,
+						 int encoding, uint32 checks, const char *uses,
+						 int uses_len, const NameData *role);
+extern int	fw_store_unsaved_seen(FwSeen **seen, int limit);
+extern void fw_store_saved_seen(FwSeen *const *seen, int count);
 extern bool fw_store_forget(const FwKey *key);
 extern bool fw_store_has_unsaved(void);
 extern int	fw_store_unsaved(FwRule *rules, int limit);
@@ -166,7 +199,11 @@ extern int	fw_store_unsaved_objects(FwObject *objects, int limit);
 extern void fw_store_saved_objects(const FwObject *objects, int count);
 extern void fw_store_load_objects(const FwObject *objects, uint64 count);
 extern void fw_store_forget_objects(void);
-extern void fw_store_foreach(void (*callback) (FwEntry *entry, void *arg),
+extern void fw_store_foreach(void (*callback) (const FwKey *key,
+											   FwStatus status,
+											   const char *query,
+											   int encoding, uint64 calls,
+											   void *arg),
 							 void *arg);
 extern bool fw_store_full_warning_due(void);
 extern void fw_count_warning(void);

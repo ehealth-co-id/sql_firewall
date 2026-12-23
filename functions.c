@@ -18,6 +18,7 @@
 #include "funcapi.h"
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
+#include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
 #include "utils/tuplestore.h"
@@ -59,42 +60,45 @@ require_superuser(const char *function)
 }
 
 static void
-put_rule(FwEntry *entry, void *arg)
+put_rule(const FwKey *key, FwStatus status, const char *query, int encoding,
+		 uint64 calls, void *arg)
 {
+	static const char *const statuses[] = {
+		[FW_OBSERVED] = "observed", [FW_PENDING] = "pending",
+		[FW_LEARNED] = "learned", [FW_APPROVED] = "approved",
+		[FW_REFUSED] = "refused"
+	};
 	RulesState *state = arg;
 	Datum		values[RULES_COLS] = {0};
 	bool		nulls[RULES_COLS] = {false};
 	bool		visible = state->is_superuser ||
-		strcmp(NameStr(entry->key.rolename), state->rolename) == 0;
+		strcmp(NameStr(key->rolename), state->rolename) == 0;
 
-	values[0] = NameGetDatum(&entry->key.dbname);
-	values[1] = NameGetDatum(&entry->key.rolename);
-	values[2] = CStringGetTextDatum(entry->key.kind == FW_KIND_UTILITY ?
+	values[0] = NameGetDatum(&key->dbname);
+	values[1] = NameGetDatum(&key->rolename);
+	values[2] = CStringGetTextDatum(key->kind == FW_KIND_UTILITY ?
 									"utility" : "query");
 	if (visible)
 	{
 		bytea	   *digest = palloc(VARHDRSZ + FW_DIGEST_LEN);
 
 		SET_VARSIZE(digest, VARHDRSZ + FW_DIGEST_LEN);
-		memcpy(VARDATA(digest), entry->key.digest, FW_DIGEST_LEN);
+		memcpy(VARDATA(digest), key->digest, FW_DIGEST_LEN);
 		values[3] = PointerGetDatum(digest);
 	}
 	else
 		nulls[3] = true;
-	values[4] = CStringGetTextDatum(entry->status == FW_APPROVED ? "approved" :
-									entry->status == FW_LEARNED ? "learned" :
-									"pending");
+	values[4] = CStringGetTextDatum(statuses[status]);
 
 	if (!state->showtext)
 		nulls[5] = true;
 	else if (!visible)
 		values[5] = CStringGetTextDatum("<insufficient privilege>");
 	else
-		values[5] = CStringGetTextDatum(pg_any_to_server(entry->query,
-														 strlen(entry->query),
-														 entry->encoding));
+		values[5] = CStringGetTextDatum(pg_any_to_server(query, strlen(query),
+														 encoding));
 
-	values[6] = Int64GetDatum((int64) pg_atomic_read_u64(&entry->calls));
+	values[6] = Int64GetDatum((int64) calls);
 
 	tuplestore_putvalues(state->rsinfo->setResult, state->rsinfo->setDesc,
 						 values, nulls);
@@ -143,7 +147,8 @@ require_writable(const char *function)
  * Returns the number of rows.
  */
 static uint64
-run(const char *sql, int nargs, Oid *types, Datum *values)
+run_with_nulls(const char *sql, int nargs, Oid *types, Datum *values,
+			   const char *nulls)
 {
 	uint64		rows = 0;
 	bool		save = fw_internal;
@@ -152,7 +157,7 @@ run(const char *sql, int nargs, Oid *types, Datum *values)
 	PG_TRY();
 	{
 		SPI_connect();
-		if (SPI_execute_with_args(sql, nargs, types, values, NULL, false, 0) < 0)
+		if (SPI_execute_with_args(sql, nargs, types, values, nulls, false, 0) < 0)
 			elog(ERROR, "sql_firewall could not change the rules");
 		rows = SPI_processed;
 		SPI_finish();
@@ -166,11 +171,17 @@ run(const char *sql, int nargs, Oid *types, Datum *values)
 	return rows;
 }
 
+static uint64
+run(const char *sql, int nargs, Oid *types, Datum *values)
+{
+	return run_with_nulls(sql, nargs, types, values, NULL);
+}
+
 /* Keep the saver from inserting what is about to be forgotten. */
 static void
 lock_rules(void)
 {
-	(void) run("LOCK TABLE sql_firewall.rules IN SHARE ROW EXCLUSIVE MODE",
+	(void) run("LOCK TABLE sql_firewall.statements IN SHARE ROW EXCLUSIVE MODE",
 			   0, NULL, NULL);
 }
 
@@ -193,52 +204,119 @@ key_from_arguments(FunctionCallInfo fcinfo, FwKey *key)
 	memcpy(key->digest, VARDATA_ANY(digest), FW_DIGEST_LEN);
 }
 
-/* Approve a rule seen before.  Returns false if it already was. */
+/* What an approved statement uses is known to its database and role. */
+static void
+learn_uses(Oid *types, Datum *values)
+{
+	(void) run("INSERT INTO sql_firewall.objects "
+			   "SELECT dbname, rolename, split_part(u, ' ', 1), "
+			   "substr(u, strpos(u, ' ') + 1) "
+			   "FROM sql_firewall.statements, unnest(uses) u "
+			   "WHERE dbname = $1 AND rolename = $2 AND kind = $3 "
+			   "AND digest = $4 AND fingerprint_version = $5 "
+			   "AND pg_version = $6 ON CONFLICT DO NOTHING",
+			   6, types, values);
+}
+
+/* Approve a statement seen before.  Returns false if it already was. */
 Datum
 sql_firewall_approve(PG_FUNCTION_ARGS)
 {
 	FwKey		key;
+	bool		known = false;
+	bool		approved = false;
 
 	require_writable("sql_firewall_approve");
 	key_from_arguments(fcinfo, &key);
 
 	for (key.kind = FW_KIND_QUERY; key.kind <= FW_KIND_UTILITY; key.kind++)
 	{
-		Oid			types[8] = {NAMEOID, NAMEOID, INT4OID, BYTEAOID, INT4OID,
-		INT4OID, INT4OID, BYTEAOID};
-		Datum		values[8];
+		Oid			types[10] = {NAMEOID, NAMEOID, INT4OID, BYTEAOID, INT4OID,
+		INT4OID, INT4OID, BYTEAOID, TEXTOID, TEXTARRAYOID};
+		Datum		values[10];
+		char		nulls[11] = "          ";
 		char	   *query;
 		int			encoding;
-		bytea	   *text;
+		uint32		checks;
+		char		uses[FW_USES_LEN];
+		bool		here;
+		bool		there;
 
-		if (!fw_store_find(&key, &query, &encoding))
-			continue;
-		if (!fw_store_has_room(&key))
-			ereport(ERROR,
-					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-					 errmsg("sql_firewall cannot hold more than %d rules",
-							fw_max_rules),
-					 errhint("Raise sql_firewall.max and restart, or delete unused rules.")));
-		text = (bytea *) cstring_to_text(query);
 		values[0] = NameGetDatum(&key.dbname);
 		values[1] = NameGetDatum(&key.rolename);
 		values[2] = Int32GetDatum(key.kind);
 		values[3] = PG_GETARG_DATUM(2);
 		values[4] = Int32GetDatum(FW_ENCODING_VERSION);
 		values[5] = Int32GetDatum(PG_VERSION_NUM / 10000);
-		values[6] = Int32GetDatum(encoding);
-		values[7] = PointerGetDatum(text);
-		PG_RETURN_BOOL(run("INSERT INTO sql_firewall.rules "
-						   "VALUES ($1, $2, $3, $4, $5, $6, $7, $8) "
-						   "ON CONFLICT DO NOTHING", 8, types, values) > 0);
+
+		/* one seen before a restart is only in the table */
+		here = fw_store_find(&key, &query, &encoding, &checks, uses);
+		there = run("SELECT FROM sql_firewall.statements "
+					"WHERE dbname = $1 AND rolename = $2 AND kind = $3 "
+					"AND digest = $4 AND fingerprint_version = $5 "
+					"AND pg_version = $6", 6, types, values) > 0;
+		if (!here && !there)
+			continue;
+		known = true;
+		if (!fw_store_has_room(&key))
+			ereport(ERROR,
+					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					 errmsg("sql_firewall cannot hold more than %d rules",
+							fw_max_rules),
+					 errhint("Raise sql_firewall.max and restart, or delete unused rules.")));
+		if (here)
+		{
+			char	   *names = fw_risk_list(checks);
+			Datum		elements[FW_USES_LEN / 2];
+			int			count = 0;
+
+			for (const char *use = uses; *use; use += strlen(use) + 1)
+				elements[count++] =
+					CStringGetTextDatum(pg_any_to_server(use, strlen(use),
+														 PG_UTF8));
+			values[6] = Int32GetDatum(encoding);
+			values[7] = PointerGetDatum(cstring_to_text(query));
+			if (names)
+				values[8] = CStringGetTextDatum(names);
+			else
+				nulls[8] = 'n';
+			values[9] = PointerGetDatum(construct_array(elements, count,
+														TEXTOID, -1, false,
+														TYPALIGN_INT));
+			if (run_with_nulls("INSERT INTO sql_firewall.statements AS s "
+							   "(dbname, rolename, kind, digest, "
+							   "fingerprint_version, pg_version, encoding, "
+							   "query, status, checks, uses, approved_by, approved_at) "
+							   "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'approved', "
+							   "coalesce(pg_catalog.string_to_array($9, ', '), '{}'), "
+							   "$10, current_user, pg_catalog.now()) "
+							   "ON CONFLICT (dbname, rolename, kind, digest, "
+							   "fingerprint_version, pg_version) DO UPDATE SET "
+							   "status = 'approved', approved_by = current_user, "
+							   "approved_at = pg_catalog.now() "
+							   "WHERE s.status <> 'approved'",
+							   10, types, values, nulls) > 0)
+				approved = true;
+		}
+		else if (run("UPDATE sql_firewall.statements SET status = 'approved', "
+					 "approved_by = current_user, approved_at = pg_catalog.now() "
+					 "WHERE dbname = $1 AND rolename = $2 AND kind = $3 "
+					 "AND digest = $4 AND fingerprint_version = $5 "
+					 "AND pg_version = $6 AND status <> 'approved'",
+					 6, types, values) > 0)
+			approved = true;
+		if (approved)
+			learn_uses(types, values);
+		break;
 	}
 
-	ereport(ERROR,
-			(errcode(ERRCODE_NO_DATA_FOUND),
-			 errmsg("sql_firewall has no rule with that digest for role \"%s\" in database \"%s\"",
-					NameStr(key.rolename), NameStr(key.dbname)),
-			 errhint("Pending rules are lost on restart; run the statement again.")));
-	PG_RETURN_BOOL(false);
+	if (!known)
+		ereport(ERROR,
+				(errcode(ERRCODE_NO_DATA_FOUND),
+				 errmsg("sql_firewall has no statement with that digest for role \"%s\" in database \"%s\"",
+						NameStr(key.rolename), NameStr(key.dbname)),
+				 errhint("Run the statement again.")));
+	PG_RETURN_BOOL(approved);
 }
 
 /* Delete a rule of any status.  Returns false if there was none. */
@@ -261,7 +339,7 @@ sql_firewall_delete(PG_FUNCTION_ARGS)
 	values[0] = NameGetDatum(&key.dbname);
 	values[1] = NameGetDatum(&key.rolename);
 	values[2] = PG_GETARG_DATUM(2);
-	if (run("DELETE FROM sql_firewall.rules "
+	if (run("DELETE FROM sql_firewall.statements "
 			"WHERE dbname = $1 AND rolename = $2 AND digest = $3",
 			3, types, values) > 0)
 		deleted = true;
@@ -279,7 +357,7 @@ sql_firewall_reset(PG_FUNCTION_ARGS)
 			   0, NULL, NULL);
 	(void) fw_store_forget(NULL);
 	fw_store_forget_objects();
-	(void) run("DELETE FROM sql_firewall.rules", 0, NULL, NULL);
+	(void) run("DELETE FROM sql_firewall.statements", 0, NULL, NULL);
 	(void) run("DELETE FROM sql_firewall.objects", 0, NULL, NULL);
 	PG_RETURN_VOID();
 }
