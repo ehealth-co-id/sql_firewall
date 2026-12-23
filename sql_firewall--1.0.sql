@@ -21,6 +21,7 @@ CREATE TABLE sql_firewall.statements (
         CHECK (status IN ('approved', 'observed', 'pending', 'refused')),
     checks text[] NOT NULL DEFAULT '{}',    -- that fired
     uses text[] NOT NULL DEFAULT '{}',      -- 'action name', see objects
+    uses_complete boolean NOT NULL DEFAULT true,    -- false if cut short
     roles name[] NOT NULL DEFAULT '{}',     -- some that ran it, at most 3
     first_seen date NOT NULL DEFAULT (now() AT TIME ZONE 'UTC'),
     last_seen date NOT NULL DEFAULT (now() AT TIME ZONE 'UTC'),

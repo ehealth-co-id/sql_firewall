@@ -27,6 +27,8 @@
 /* observed and pending statements kept in shared memory, and in the table */
 #define FW_MAX_SEEN		1000
 #define FW_MAX_SEEN_ROWS 10000
+/* refused statements have room of their own, beside sql_firewall.max */
+#define FW_MAX_REFUSED	1000
 /* bytes kept of what one of them uses; what does not fit is left out */
 #define FW_USES_LEN		1024
 #define FW_MAX_ROLES	3
@@ -224,7 +226,7 @@ extern void fw_object_key(FwObjectKey *key, const FwKey *owner,
 extern bool fw_store_learn_object(const FwObjectKey *key, const char *name);
 extern int	fw_store_unsaved_objects(FwObject *objects, int limit);
 extern void fw_store_saved_objects(const FwObject *objects, int count);
-extern void fw_store_load_objects(const FwObject *objects, uint64 count);
+extern uint32 fw_store_load_objects(const FwObject *objects, uint64 count);
 extern void fw_store_forget_objects(void);
 extern void fw_store_foreach(void (*callback) (const FwKey *key,
 											   FwStatus status,
@@ -241,6 +243,7 @@ extern void fw_reset_counts(void);
 
 /* worker.c */
 extern void fw_workers_init(void);
+extern Datum fw_uses_array(const char *uses, bool *complete);
 
 /* sql_firewall.c */
 extern void fw_violation(const char *message, const char *detail_log);

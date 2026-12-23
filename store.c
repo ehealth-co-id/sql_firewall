@@ -15,6 +15,7 @@
  */
 #include "postgres.h"
 
+#include "access/xlog.h"
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "storage/ipc.h"
@@ -79,7 +80,7 @@ seen_size(void)
 static long
 table_size(void)
 {
-	return fw_max_rules;
+	return (long) fw_max_rules + FW_MAX_REFUSED;
 }
 
 void
@@ -230,8 +231,7 @@ remove_entry(FwEntry *entry)
 static bool
 is_full(void)
 {
-	return fw->count[FW_APPROVED] + fw->count[FW_LEARNED] +
-		fw->count[FW_REFUSED] >= fw_max_rules;
+	return fw->count[FW_APPROVED] + fw->count[FW_LEARNED] >= fw_max_rules;
 }
 
 /* Is this a copy of a row, which only loading may change or remove? */
@@ -309,10 +309,13 @@ fw_store_find(const FwKey *key, char **query, int *encoding, uint32 *checks,
 bool
 fw_store_has_room(const FwKey *key)
 {
+	FwEntry    *entry;
 	bool		room;
 
 	LWLockAcquire(fw->lock, LW_SHARED);
-	room = hash_search(fw_rules, key, HASH_FIND, NULL) != NULL || !is_full();
+	entry = hash_search(fw_rules, key, HASH_FIND, NULL);
+	/* a refused statement has none of the room for rules */
+	room = (entry && entry->status != FW_REFUSED) || !is_full();
 	LWLockRelease(fw->lock);
 
 	return room;
@@ -369,7 +372,10 @@ is_news(const FwSeen *seen, FwStatus status, int32 day, uint32 checks,
 		(seen->nroles < FW_MAX_ROLES && !has_role(seen, role));
 }
 
-/* Make room by forgetting one that the table has.  Returns false if none. */
+/*
+ * Make room by forgetting one that the table has; on a standby, which saves
+ * nothing, any one.  Returns false if none.
+ */
 static bool
 evict_seen(void)
 {
@@ -378,7 +384,7 @@ evict_seen(void)
 
 	hash_seq_init(&seq, fw_seen);
 	while ((seen = hash_seq_search(&seq)) != NULL)
-		if (seen->saved)
+		if (seen->saved || RecoveryInProgress())
 		{
 			hash_seq_term(&seq);
 			remove_seen(seen);
@@ -658,8 +664,14 @@ fw_store_load(const FwRule *rules, uint64 count)
 		FwStatus	status = rule->refused ? FW_REFUSED : FW_APPROVED;
 
 		entry = hash_search(fw_rules, &rule->key, HASH_FIND, NULL);
-		if (!entry && is_full())
+		/* refused rows and rules are limited separately */
+		if ((!entry || (entry->status == FW_REFUSED) != rule->refused) &&
+			(rule->refused ? fw->count[FW_REFUSED] >= FW_MAX_REFUSED :
+			 is_full()))
 		{
+			/* what it was before must not stay */
+			if (entry)
+				remove_entry(entry);
 			dropped++;
 			continue;
 		}
@@ -807,10 +819,14 @@ remove_object(ObjectEntry *entry)
 	hash_search(fw_objects, &entry->key, HASH_REMOVE, NULL);
 }
 
-/* Make the known objects those of the table, keeping unsaved ones. */
-void
+/*
+ * Make the known objects those of the table, keeping unsaved ones.  Returns the
+ * number of objects that did not fit.
+ */
+uint32
 fw_store_load_objects(const FwObject *objects, uint64 count)
 {
+	uint32		dropped = 0;
 	HASH_SEQ_STATUS seq;
 	ObjectEntry *entry;
 
@@ -832,12 +848,17 @@ fw_store_load_objects(const FwObject *objects, uint64 count)
 		if (!entry)
 			entry = new_object(&objects[i].key, objects[i].name);
 		if (!entry)
+		{
+			dropped++;
 			continue;
+		}
 		if (!entry->approved && !entry->saved)
 			fw->unsaved_objects--;
 		entry->approved = true;
 	}
 	LWLockRelease(fw->lock);
+
+	return dropped;
 }
 
 /* Forget the objects that are not in the table. */

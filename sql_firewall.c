@@ -263,8 +263,13 @@ see(const Record *record, FwStatus status)
 		const char *action = fw_action_name(use->action);
 		int			size = strlen(action) + strlen(use->name) + 2;
 
-		if (len + size >= FW_USES_LEN)
+		/* leave room to say that not all of them fit */
+		if (len + size >= FW_USES_LEN - 4)
+		{
+			memcpy(uses + len, "...", 4);
+			len += 4;
 			break;
+		}
 		len += sprintf(uses + len, "%s %s", action, use->name) + 1;
 	}
 	if (fw_store_see(&record->key, status, record->query,

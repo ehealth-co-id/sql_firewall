@@ -36,6 +36,7 @@
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
+#include "utils/timestamp.h"
 #if PG_VERSION_NUM >= 160000
 #include "varatt.h"
 #endif
@@ -238,6 +239,8 @@ load(void)
 static void
 load_objects(void)
 {
+	static uint32 reported_dropped = 0;
+	uint32		dropped;
 	FwObject   *objects;
 	uint64		count;
 	uint64		usable = 0;
@@ -268,7 +271,14 @@ load_objects(void)
 				usable++;
 			}
 	}
-	fw_store_load_objects(objects, usable);
+	dropped = fw_store_load_objects(objects, usable) + (count - usable);
+	if (dropped != reported_dropped && dropped > 0)
+		ereport(LOG,
+				(errmsg("sql_firewall could not load %u known objects", dropped),
+				 errdetail("It knows at most %d, with names shorter than %d bytes.",
+						   FW_MAX_OBJECTS, FW_OBJECT_NAME_LEN),
+				 errhint("Delete unused rows of sql_firewall.objects; until then they count as unknown.")));
+	reported_dropped = dropped;
 }
 
 void
@@ -442,16 +452,26 @@ names(const NameData *values, int count)
 										   false, TYPALIGN_CHAR));
 }
 
-/* "action name" strings ended by an empty one, as a text array */
-static Datum
-texts(const char *uses)
+/*
+ * "action name" strings ended by an empty one, as a text array.  A last string
+ * of "..." says that more did not fit.
+ */
+Datum
+fw_uses_array(const char *uses, bool *complete)
 {
 	Datum		datums[FW_USES_LEN / 2];
 	int			count = 0;
 
+	*complete = true;
 	for (const char *use = uses; *use; use += strlen(use) + 1)
-		datums[count++] = CStringGetTextDatum(pg_any_to_server(use, strlen(use),
-															   PG_UTF8));
+	{
+		if (strcmp(use, "...") == 0)
+			*complete = false;
+		else
+			datums[count++] =
+				CStringGetTextDatum(pg_any_to_server(use, strlen(use),
+													 PG_UTF8));
+	}
 	return PointerGetDatum(construct_array(datums, count, TEXTOID, -1, false,
 										   TYPALIGN_INT));
 }
@@ -463,8 +483,9 @@ texts(const char *uses)
 static int
 save_seen(void)
 {
-	Oid			types[12] = {NAMEOID, NAMEOID, INT4OID, BYTEAOID, INT4OID,
-	INT4OID, INT4OID, BYTEAOID, TEXTOID, TEXTOID, TEXTARRAYOID, NAMEARRAYOID};
+	Oid			types[13] = {NAMEOID, NAMEOID, INT4OID, BYTEAOID, INT4OID,
+		INT4OID, INT4OID, BYTEAOID, TEXTOID, TEXTOID, TEXTARRAYOID, NAMEARRAYOID,
+	BOOLOID};
 	FwSeen	  **copies = NULL;
 	MemoryContext old = CurrentMemoryContext;
 	int			count = 0;
@@ -486,8 +507,9 @@ save_seen(void)
 		bytea	   *digest = palloc(VARHDRSZ + FW_DIGEST_LEN);
 		bytea	   *query = palloc(VARHDRSZ + len);
 		char	   *checks = fw_risk_list(seen->checks);
-		Datum		values[12];
-		char		nulls[13] = "            ";
+		Datum		values[13];
+		char		nulls[14] = "             ";
+		bool		complete;
 
 		SET_VARSIZE(digest, VARHDRSZ + FW_DIGEST_LEN);
 		memcpy(VARDATA(digest), seen->key.digest, FW_DIGEST_LEN);
@@ -507,15 +529,16 @@ save_seen(void)
 			values[9] = CStringGetTextDatum(checks);
 		else
 			nulls[9] = 'n';
-		values[10] = texts(FW_SEEN_USES(seen));
+		values[10] = fw_uses_array(FW_SEEN_USES(seen), &complete);
 		values[11] = names(seen->roles, seen->nroles);
+		values[12] = BoolGetDatum(complete);
 		if (SPI_execute_with_args("INSERT INTO sql_firewall.statements AS s "
 								  "(dbname, rolename, kind, digest, "
 								  "fingerprint_version, pg_version, encoding, "
-								  "query, status, checks, uses, roles) "
+								  "query, status, checks, uses, roles, uses_complete) "
 								  "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, "
 								  "coalesce(string_to_array($10, ', '), '{}'), "
-								  "$11, $12) "
+								  "$11, $12, $13) "
 								  "ON CONFLICT (dbname, rolename, kind, digest, "
 								  "fingerprint_version, pg_version) DO UPDATE SET "
 								  "status = CASE WHEN excluded.status = 'pending' "
@@ -523,12 +546,19 @@ save_seen(void)
 								  "checks = ARRAY(SELECT DISTINCT c FROM "
 								  "unnest(s.checks || excluded.checks) c ORDER BY c), "
 								  "uses = excluded.uses, "
+								  "uses_complete = excluded.uses_complete, "
 								  "roles = (ARRAY(SELECT DISTINCT r FROM "
 								  "unnest(s.roles || excluded.roles) r))[1:3], "
 								  "days = s.days + (s.last_seen < excluded.last_seen)::int, "
 								  "last_seen = greatest(s.last_seen, excluded.last_seen) "
-								  "WHERE s.status IN ('observed', 'pending')",
-								  12, types, values, nulls, false, 0) != SPI_OK_INSERT)
+								  /* don't rewrite a row for nothing */
+								  "WHERE s.status IN ('observed', 'pending') AND ("
+								  "(excluded.status = 'pending' AND s.status <> 'pending') "
+								  "OR s.last_seen < excluded.last_seen "
+								  "OR NOT excluded.checks <@ s.checks "
+								  "OR (cardinality(s.roles) < 3 AND NOT excluded.roles <@ s.roles) "
+								  "OR s.uses <> excluded.uses)",
+								  13, types, values, nulls, false, 0) != SPI_OK_INSERT)
 			elog(ERROR, "sql_firewall could not save a statement");
 	}
 	/* the copies live in the transaction's memory: note them before it ends */
@@ -595,6 +625,9 @@ prune_seen(void)
 void
 fw_saver_main(Datum arg)
 {
+	bool		prune_due = false;
+	TimestampTz last_prune = 0;
+
 	start_worker();
 	/* never wait for a standby */
 	SetConfigOption("synchronous_commit", "local", PGC_SUSET, PGC_S_OVERRIDE);
@@ -622,9 +655,18 @@ fw_saver_main(Datum arg)
 					if (count < SAVE_BATCH)
 						break;
 				}
-				if (saved)
-					prune_seen();
+				prune_due |= saved;
 			}
+		}
+		/* it reads the table, so not more than once a minute */
+		if (prune_due &&
+			(last_prune == 0 ||
+			 TimestampDifferenceExceeds(last_prune, GetCurrentTimestamp(),
+										60 * 1000)))
+		{
+			prune_seen();
+			last_prune = GetCurrentTimestamp();
+			prune_due = false;
 		}
 		nap();
 	}

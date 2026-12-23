@@ -256,10 +256,10 @@ sql_firewall_approve(PG_FUNCTION_ARGS)
 
 	for (key.kind = FW_KIND_QUERY; key.kind <= FW_KIND_UTILITY; key.kind++)
 	{
-		Oid			types[10] = {NAMEOID, NAMEOID, INT4OID, BYTEAOID, INT4OID,
-		INT4OID, INT4OID, BYTEAOID, TEXTOID, TEXTARRAYOID};
-		Datum		values[10];
-		char		nulls[11] = "          ";
+		Oid			types[11] = {NAMEOID, NAMEOID, INT4OID, BYTEAOID, INT4OID,
+		INT4OID, INT4OID, BYTEAOID, TEXTOID, TEXTARRAYOID, BOOLOID};
+		Datum		values[11];
+		char		nulls[12] = "           ";
 		char	   *query;
 		int			encoding;
 		uint32		checks;
@@ -292,35 +292,30 @@ sql_firewall_approve(PG_FUNCTION_ARGS)
 		if (here)
 		{
 			char	   *names = fw_risk_list(checks);
-			Datum		elements[FW_USES_LEN / 2];
-			int			count = 0;
+			bool		complete;
 
-			for (const char *use = uses; *use; use += strlen(use) + 1)
-				elements[count++] =
-					CStringGetTextDatum(pg_any_to_server(use, strlen(use),
-														 PG_UTF8));
 			values[6] = Int32GetDatum(encoding);
 			values[7] = PointerGetDatum(cstring_to_text(query));
 			if (names)
 				values[8] = CStringGetTextDatum(names);
 			else
 				nulls[8] = 'n';
-			values[9] = PointerGetDatum(construct_array(elements, count,
-														TEXTOID, -1, false,
-														TYPALIGN_INT));
+			values[9] = fw_uses_array(uses, &complete);
+			values[10] = BoolGetDatum(complete);
 			if (run_with_nulls("INSERT INTO sql_firewall.statements AS s "
 							   "(dbname, rolename, kind, digest, "
 							   "fingerprint_version, pg_version, encoding, "
-							   "query, status, checks, uses, approved_by, approved_at) "
+							   "query, status, checks, uses, approved_by, approved_at, "
+							   "uses_complete) "
 							   "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'approved', "
 							   "coalesce(pg_catalog.string_to_array($9, ', '), '{}'), "
-							   "$10, current_user, pg_catalog.now()) "
+							   "$10, current_user, pg_catalog.now(), $11) "
 							   "ON CONFLICT (dbname, rolename, kind, digest, "
 							   "fingerprint_version, pg_version) DO UPDATE SET "
 							   "status = 'approved', approved_by = current_user, "
 							   "approved_at = pg_catalog.now() "
 							   "WHERE s.status <> 'approved'",
-							   10, types, values, nulls) > 0)
+							   11, types, values, nulls) > 0)
 				approved = true;
 		}
 		else if (run("UPDATE sql_firewall.statements SET status = 'approved', "

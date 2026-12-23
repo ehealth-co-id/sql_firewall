@@ -401,6 +401,15 @@ pg_ctl restart -s -w -l /tmp/server.log -m fast
 sleep 2
 equals 'lowered max: as many as fit are loaded' "$(approved)" 100
 if grep -q 'could not load 5 rules' /tmp/server.log; then ok 'lowered max: reported'; else not_ok 'lowered max: reported' 'no line'; fi
+# Refused statements have room of their own, so that full rules don't lose them.
+refuse="UPDATE sql_firewall.statements SET status = 'refused' WHERE digest =
+	(SELECT digest FROM sql_firewall.statements WHERE status = 'approved' AND
+	 digest NOT IN (SELECT digest FROM sql_firewall.sql_firewall_statements) LIMIT 1)"
+off -c "$refuse" >/dev/null
+sleep 2
+equals 'lowered max: a refusal is still loaded' "$(off -c "SELECT count(*) FROM sql_firewall.sql_firewall_statements WHERE status = 'refused'")" 1
+off -c "UPDATE sql_firewall.statements SET status = 'approved' WHERE status = 'refused'" >/dev/null
+sleep 2
 mode learning
 printf 'SET work_mem = %s;\n' 2001 2002 2003 | sql -U app >/dev/null
 equals 'full: warned once, not per statement' "$(grep -c 'WARNING:.*cannot learn more than' /tmp/server.log)" 1
@@ -814,6 +823,27 @@ equals 'ddl: a rule set waits for a person' "$(row "concat_ws(' ', status, dbnam
 ddl2='CREATE TEMP TABLE d2 (id int)'
 sql -U app -c "$ddl2" >/dev/null
 equals 'ddl: a role of its own learns it' "$(row status "$ddl2")" approved
+# What a statement uses may be too long to keep whole.
+mode disabled
+long=a_table_with_a_name_long_enough_to_fill_the_room
+for i in $(seq 1 20); do
+	sql -c "CREATE TABLE ${long}_$i (id int)" -c "GRANT ALL ON ${long}_$i TO app"
+done >/dev/null
+many="SELECT FROM $(seq 1 20 | sed "s/.*/${long}_&/" | paste -sd ,)"
+mode permissive
+sql -U app -c "$many" >/dev/null
+settle
+# its text is cut short too, so it can't be looked up by it
+equals 'uses: marked when cut short' "$(off -c 'SELECT count(*) FROM sql_firewall.statements WHERE NOT uses_complete AND cardinality(uses) BETWEEN 1 AND 19')" 1
+equals 'uses: otherwise complete' "$(row uses_complete "$s1")" t
+# Known objects that don't fit are reported.
+mode disabled
+sql -c "INSERT INTO sql_firewall.objects SELECT 'many', 'x', 'select', 'public.t' || i
+	FROM generate_series(1, 20100) i" >/dev/null
+sleep 3
+if grep -q 'could not load [0-9]* known objects' /tmp/server.log; then ok 'objects: overflow reported'
+else not_ok 'objects: overflow reported' 'no line'; fi
+sql -c "DELETE FROM sql_firewall.objects WHERE dbname = 'many'" >/dev/null
 # Evidence is limited, and never takes the room of rules.
 mode disabled
 sql -c "INSERT INTO sql_firewall.statements (dbname, rolename, kind, digest,
@@ -822,6 +852,8 @@ sql -c "INSERT INTO sql_firewall.statements (dbname, rolename, kind, digest,
 		current_setting('server_version_num')::int / 10000, 6, 'q', 'pending', current_date - 9
 	FROM generate_series(1, 10010) i" >/dev/null
 before=$(approved)
+# the saver prunes at most once a minute, and at once when it starts
+restart
 mode permissive
 sql -U app -c 'SELECT id, v FROM seen' >/dev/null
 sleep 3
