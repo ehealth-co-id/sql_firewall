@@ -952,6 +952,13 @@ allowed 'sealed: known columns run' -U app -c 'SELECT a, a FROM sealme'
 blocked 'sealed: blocks when chosen' -U app -c 'SELECT b, b FROM sealme'
 mode disabled
 sql -c 'ALTER ROLE app RESET sql_firewall.guard_checks' -c 'ALTER SYSTEM RESET sql_firewall.seal_after_days' -c 'SELECT pg_reload_conf()' >/dev/null
+equals 'review: what guard would block' \
+	"$(off -c "SELECT count(*) > 0 FROM sql_firewall.review WHERE status = 'observed' AND checks <> '{}'")" t
+mode permissive
+sql -U app -c 'EXPLAIN SELECT id, id, id FROM unseen' >/dev/null
+equals 'explain: permissive reports what guard would block' \
+	"$(off -c "SELECT count(*) FROM sql_firewall.sql_firewall_recent WHERE reason = 'no matching rule, guard would block' AND query = 'EXPLAIN SELECT id, id, id FROM unseen' AND NOT blocked AND checks = 'unknown_table'")" 1
+mode disabled
 equals 'recent: the block, its reason and check' \
 	"$(sql -c "SELECT DISTINCT blocked, reason, checks, rolename FROM sql_firewall.sql_firewall_recent WHERE query = 'SELECT gfun()'")" \
 	't|blocked by guard|unknown_function|app'
@@ -1016,6 +1023,11 @@ approved_on 1 "$(q 'a = ? AND b = ? AND c = ? AND d = ?')"
 sleep 2
 equals 'template: confirmed by two later rules' "$(state)" confirmed
 mode enforcing
+mode permissive
+sql -U app -c "$(q 'a = 2 AND b = 2 AND a = 3')" -c "$(q 'd = 2 AND a = 2')" >/dev/null
+equals 'template: reported before a table is enabled' \
+	"$(off -c "SELECT count(*) FROM sql_firewall.sql_firewall_recent WHERE reason = 'a template would allow it, if its tables were enabled'")" 1
+mode enforcing
 blocked 'template: a table must be enabled' -U app -c "$(q 'a = 2 AND d = 2')"
 equals 'template: the log says why' "$(grep -c 'no matching rule (template: table not enabled)' /tmp/server.log | grep -c '^[1-9]')" 1
 mode disabled
@@ -1042,11 +1054,18 @@ equals 'parent: proposed for filters with nothing else in common' \
 mode enforcing
 blocked 'parent: not allowed until approved' -U app -c "$(ids 'a = 2')"
 mode disabled
-equals 'parent: approve' "$(sql -c "SELECT sql_firewall_approve_parent(dbname, rolename, base) FROM sql_firewall.templates WHERE example LIKE 'SELECT id FROM tpl%'")" t
+out=$(sql -c "SELECT sql_firewall_approve_parent(dbname, rolename, base, '{}') FROM sql_firewall.templates WHERE example LIKE 'SELECT id FROM tpl%'")
+case $out in *'not the ones given'*) ok 'parent: only what was looked at' ;; *) not_ok 'parent: only what was looked at' "$out" ;; esac
+equals 'parent: approve' "$(sql -c "SELECT sql_firewall_approve_parent(dbname, rolename, base, core) FROM sql_firewall.templates WHERE example LIKE 'SELECT id FROM tpl%'")" t
 sleep 2
 mode enforcing
 allowed 'parent: the shared filters alone' -U app -c "$(ids 'a = 2')"
 blocked 'parent: and nothing wider' -U app -c "$(ids 'a = 2 AND b = 2 AND c = 2')"
+mode disabled
+sql -c "SELECT sql_firewall_refuse(dbname, rolename, digest) FROM sql_firewall.statements WHERE convert_from(query, 'UTF8') = '$(ids 'a = ? AND b = ?')'" >/dev/null
+sleep 2
+mode enforcing
+blocked 'parent: a refusal turns it off' -U app -c "$(ids 'a = 2')"
 mode disabled
 sql -c "SELECT sql_firewall_refuse(dbname, rolename, digest) FROM sql_firewall.statements WHERE convert_from(query, 'UTF8') = '$(q 'a = ? AND c = ?')'" >/dev/null
 sleep 2
@@ -1054,6 +1073,20 @@ mode enforcing
 blocked 'template: refusing one rule turns it off' -U app -c "$(q 'a = 2 AND d = 2')"
 mode disabled
 sql -c 'SELECT sql_firewall_reset()' >/dev/null
+# A group too large to form a template from is not judged by a part of it.
+sql -U app -c 'SELECT v, v, v FROM tpl WHERE a = 1' >/dev/null
+mode learning
+sql -U app -c 'SELECT v, v, v FROM tpl WHERE a = 1' >/dev/null
+settle
+sql -c "INSERT INTO sql_firewall.statements (dbname, rolename, kind, digest, fingerprint_version,
+		pg_version, encoding, query, status, base, filters)
+	SELECT dbname, rolename, kind, sha256(i::text::bytea), fingerprint_version, pg_version, encoding,
+		query, status, base, filters || sha256(i::text::bytea)
+	FROM sql_firewall.statements, generate_series(1, 70) i WHERE status = 'approved' AND base IS NOT NULL
+		AND convert_from(query, 'UTF8') = 'SELECT v, v, v FROM tpl WHERE a = ?'" >/dev/null
+sleep 2
+mode disabled
+equals 'template: too many rules' "$(sql -c "SELECT state, parent_possible FROM sql_firewall.templates WHERE rules >= 60")" 'too many rules|f'
 equals 'reset: parents too' "$(sql -c 'SELECT count(*) FROM sql_firewall.parents')" 0
 
 # emergency_off wins over a role's own mode, in sessions already open.

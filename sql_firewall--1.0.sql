@@ -24,7 +24,7 @@ CREATE TABLE sql_firewall.statements (
     base bytea,                 -- of a split statement, without its WHERE
     filters bytea[] NOT NULL DEFAULT '{}',  -- and the operands of that
     uses text[] NOT NULL DEFAULT '{}',      -- 'action name', see objects
-    uses_complete boolean NOT NULL DEFAULT true,    -- false if cut short
+    uses_complete boolean NOT NULL DEFAULT true,    -- false if cut short or learned
     roles name[] NOT NULL DEFAULT '{}',     -- some that ran it, at most 3
     first_seen date NOT NULL DEFAULT (now() AT TIME ZONE 'UTC'),
     last_seen date NOT NULL DEFAULT (now() AT TIME ZONE 'UTC'),
@@ -236,7 +236,8 @@ CREATE VIEW sql_firewall.candidates AS
     AND (rolename <> '' OR cardinality(roles) >= 3)
     AND pg_version = current_setting('server_version_num')::int / 10000;
 
--- Pending statements and candidates, grouped by what they use and what fired.
+-- Pending statements, candidates and those a check fired on, grouped by what
+-- they use and what fired.
 -- new_objects would become known to every later statement if they are approved.
 CREATE VIEW sql_firewall.review AS
   WITH waiting AS (
@@ -249,7 +250,15 @@ CREATE VIEW sql_firewall.review AS
     UNION ALL
     SELECT c.dbname, c.rolename, 'candidate', c.digest, c.uses, '{}', c.roles,
            c.first_seen, c.last_seen, c.query
-    FROM sql_firewall.candidates c)
+    FROM sql_firewall.candidates c
+    UNION ALL
+    -- what ran although a check fired: in permissive, what guard would block
+    SELECT dbname, rolename, 'observed', digest, uses, checks, roles,
+           first_seen, last_seen,
+           convert_from(query, pg_encoding_to_char(encoding))
+    FROM sql_firewall.statements
+    WHERE status = 'observed' AND checks <> '{}'
+      AND pg_version = current_setting('server_version_num')::int / 10000)
   SELECT w.dbname, w.rolename, w.status, w.uses, w.checks,
          count(*) AS statements,
          (SELECT count(DISTINCT r) FROM waiting x, unnest(x.roles) r
@@ -275,6 +284,7 @@ CREATE FUNCTION sql_firewall_templates(
     OUT base bytea,
     OUT rules int,
     OUT shared_filters int,
+    OUT core bytea[],
     OUT confirmations int,
     OUT confirmed_on date,
     OUT state text,
@@ -299,12 +309,14 @@ CREATE VIEW sql_firewall.templates AS
             AND s.base = t.base AND s.status = 'observed') AS observed
   FROM sql_firewall_templates() t;
 
-CREATE FUNCTION sql_firewall_approve_parent(dbname name, rolename name, base bytea)
+-- core is the one the person looked at; it must still be the shared one.
+CREATE FUNCTION sql_firewall_approve_parent(dbname name, rolename name, base bytea,
+    core bytea[])
 RETURNS boolean
 AS 'MODULE_PATHNAME'
 LANGUAGE C STRICT
 SET search_path = pg_catalog, pg_temp;
-REVOKE ALL ON FUNCTION sql_firewall_approve_parent(name, name, bytea) FROM PUBLIC;
+REVOKE ALL ON FUNCTION sql_firewall_approve_parent(name, name, bytea, bytea[]) FROM PUBLIC;
 
 -- Manage single rules.
 CREATE FUNCTION sql_firewall_approve(dbname name, rolename name, digest bytea)

@@ -20,6 +20,8 @@
 
 #include <limits.h>
 
+#include "utils/hsearch.h"
+
 #include "sql_firewall.h"
 
 /* How many of a statement's filters are this one? */
@@ -175,22 +177,26 @@ fw_template_describe(const FwMember *members, int count, FwTemplateInfo *info)
 		is_parent(members, count, &info->core);
 }
 
-/* May the template of the statement's owner and base allow it? */
-FwVerdict
-fw_template_match(const FwKey *owner, const FwSplit *split, int *confirmations)
+static FwVerdict
+match(const FwKey *owner, const FwSplit *split, int *confirmations)
 {
 	FwMember   *members = palloc(FW_MAX_GROUP * sizeof(FwMember));
+	bool		refused;
 	int			count = fw_store_members(owner, split->base, members,
-										 FW_MAX_GROUP);
+										 FW_MAX_GROUP, &refused);
 	FwTemplateInfo info;
 	FwVerdict	verdict;
 
-	fw_template_describe(members, count, &info);
-	*confirmations = info.confirmations;
-	if (info.refused)
+	*confirmations = 0;
+	if (refused)
 		verdict = FW_TPL_REFUSED;
+	/* a group that did not fit is not judged by a part of it */
+	else if (count >= FW_MAX_GROUP)
+		verdict = FW_TPL_NONE;
 	else
 	{
+		fw_template_describe(members, count, &info);
+		*confirmations = info.confirmations;
 		verdict = fits(split, members, count, INT_MAX);
 		if (verdict == FW_TPL_FITS && info.confirmations < 2)
 			verdict = FW_TPL_UNCONFIRMED;
@@ -198,6 +204,56 @@ fw_template_match(const FwKey *owner, const FwSplit *split, int *confirmations)
 	pfree(members);
 
 	return verdict;
+}
+
+/*
+ * May the template of the statement's owner and base allow it?  Forming one
+ * reads every rule, so the answer for a statement is kept until the rules are
+ * loaded again.
+ */
+FwVerdict
+fw_template_match(const FwKey *key, const FwSplit *split, int *confirmations)
+{
+	typedef struct Cached
+	{
+		FwKey		key;		/* must be first */
+		uint64		generation;
+		FwVerdict	verdict;
+		int			confirmations;
+	} Cached;
+	static HTAB *cache = NULL;
+	uint64		generation = fw_store_generation();
+	Cached	   *cached;
+	bool		found;
+
+	if (cache && hash_get_num_entries(cache) >= 1000)
+	{
+		hash_destroy(cache);
+		cache = NULL;
+	}
+	if (!cache)
+	{
+		HASHCTL		info = {
+			.keysize = sizeof(FwKey),
+			.entrysize = sizeof(Cached)
+		};
+
+		cache = hash_create("sql_firewall templates", 128, &info,
+							HASH_ELEM | HASH_BLOBS);
+	}
+	cached = hash_search(cache, key, HASH_FIND, &found);
+	if (!found || cached->generation != generation)
+	{
+		int			n;
+		FwVerdict	verdict = match(key, split, &n);
+
+		cached = hash_search(cache, key, HASH_ENTER, NULL);
+		cached->generation = generation;
+		cached->verdict = verdict;
+		cached->confirmations = n;
+	}
+	*confirmations = cached->confirmations;
+	return cached->verdict;
 }
 
 /* A parent is looked up like a rule, under a digest of its parts. */

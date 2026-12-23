@@ -254,20 +254,22 @@ sql_firewall_templates(PG_FUNCTION_ARGS)
 	FwMember   *members;
 	int			limit;
 	int			count;
+	bool		any_refused;
 
 	fw_require_loaded();
 	InitMaterializedSRF(fcinfo, 0);
 	rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 	limit = fw_max_rules + FW_MAX_REFUSED;
 	members = palloc_extended((Size) limit * sizeof(FwMember), MCXT_ALLOC_HUGE);
-	count = fw_store_members(NULL, NULL, members, limit);
+	count = fw_store_members(NULL, NULL, members, limit, &any_refused);
 	qsort(members, count, sizeof(FwMember), compare_members);
 
 	for (int first = 0, next; first < count; first = next)
 	{
 		FwTemplateInfo info;
-		Datum		values[10];
-		bool		nulls[10] = {false};
+		Datum		values[11];
+		bool		nulls[11] = {false};
+		Datum		core[FW_MAX_FILTERS];
 		Datum	   *digests;
 		int			n;
 		int			size;
@@ -278,8 +280,11 @@ sql_firewall_templates(PG_FUNCTION_ARGS)
 		n = next - first;
 		if (n < 2)
 			continue;
-		/* the same cap as matching has */
+		/* as when matching, a group over the cap is not judged by a part */
 		size = Min(n, FW_MAX_GROUP);
+		for (int i = size; i < n; i++)
+			if (members[first + i].refused)
+				members[first].refused = true;
 		fw_template_describe(&members[first], size, &info);
 		digests = palloc(size * sizeof(Datum));
 		for (int i = 0; i < size; i++)
@@ -290,20 +295,27 @@ sql_firewall_templates(PG_FUNCTION_ARGS)
 		values[2] = bytes(members[first].split.base);
 		values[3] = Int32GetDatum(info.rules);
 		values[4] = Int32GetDatum(info.core.nfilters);
-		values[5] = Int32GetDatum(info.confirmations);
-		if (info.confirmations >= 2)
-			values[6] = DateADTGetDatum(info.confirmed_day);
+		for (int i = 0; i < info.core.nfilters; i++)
+			core[i] = bytes(info.core.filters[i]);
+		values[5] = PointerGetDatum(construct_array(core, info.core.nfilters,
+													BYTEAOID, -1, false,
+													TYPALIGN_INT));
+		values[6] = Int32GetDatum(info.confirmations);
+		if (info.confirmations >= 2 && n < FW_MAX_GROUP)
+			values[7] = DateADTGetDatum(info.confirmed_day);
 		else
-			nulls[6] = true;
-		values[7] = CStringGetTextDatum(info.refused ? "refused" :
+			nulls[7] = true;
+		values[8] = CStringGetTextDatum(info.refused ? "refused" :
+										n >= FW_MAX_GROUP ? "too many rules" :
 										info.rules < 2 ? "flagged" :
 										info.core.nfilters == 0 ? "no shared filter" :
 										info.confirmations < 2 ?
 										psprintf("unconfirmed, %d of 2",
 												 info.confirmations) :
 										"confirmed");
-		values[8] = BoolGetDatum(info.parent && !info.refused);
-		values[9] = PointerGetDatum(construct_array(digests, size, BYTEAOID,
+		values[9] = BoolGetDatum(info.parent && !info.refused &&
+								 n < FW_MAX_GROUP);
+		values[10] = PointerGetDatum(construct_array(digests, size, BYTEAOID,
 													-1, false, TYPALIGN_INT));
 		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values,
 							 nulls);
@@ -578,19 +590,43 @@ sql_firewall_approve_parent(PG_FUNCTION_ARGS)
 	Datum		values[6];
 	Datum		filters[FW_MAX_FILTERS];
 	int			count;
+	bool		refused;
+	Datum	   *shown;
+	bool	   *shown_null;
+	int			shown_count;
+	bool		same;
 
 	require_writable("sql_firewall_approve_parent");
 	key_from_arguments(fcinfo, &key);
 	members = palloc(FW_MAX_GROUP * sizeof(FwMember));
 	/* the third argument is the base */
-	count = fw_store_members(&key, key.digest, members, FW_MAX_GROUP);
+	count = fw_store_members(&key, key.digest, members, FW_MAX_GROUP,
+							 &refused);
 	fw_template_describe(members, count, &info);
-	if (!info.parent || info.refused)
+	if (!info.parent || refused || count >= FW_MAX_GROUP)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("sql_firewall proposes no parent for that base"),
 				 errdetail("It takes 3 approved rules that share a filter and have no other in common, and none refused."),
 				 errhint("See sql_firewall.templates.")));
+
+	/* what is approved must be what was looked at */
+	deconstruct_array(PG_GETARG_ARRAYTYPE_P(3), BYTEAOID, -1, false,
+					  TYPALIGN_INT, &shown, &shown_null, &shown_count);
+	same = shown_count == info.core.nfilters;
+	for (int i = 0; same && i < shown_count; i++)
+	{
+		bytea	   *filter = shown_null[i] ? NULL : DatumGetByteaPP(shown[i]);
+
+		same = filter && VARSIZE_ANY_EXHDR(filter) == FW_DIGEST_LEN &&
+			memcmp(VARDATA_ANY(filter), info.core.filters[i],
+				   FW_DIGEST_LEN) == 0;
+	}
+	if (!same)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("the shared filters are not the ones given"),
+				 errhint("Look at sql_firewall.templates again.")));
 
 	for (int i = 0; i < info.core.nfilters; i++)
 	{

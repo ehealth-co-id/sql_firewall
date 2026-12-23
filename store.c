@@ -42,6 +42,7 @@ typedef struct FwShared
 	pg_atomic_uint64 warnings;
 	pg_atomic_uint64 errors;
 	uint64		recorded;		/* entries ever put in recent[] */
+	pg_atomic_uint64 generation;	/* how often the rules were loaded */
 	FwRecent	recent[FW_MAX_RECENT];
 } FwShared;
 
@@ -133,6 +134,7 @@ fw_store_shmem_startup(void)
 		pg_atomic_init_u64(&fw->full_warned, 0);
 		pg_atomic_init_u64(&fw->warnings, 0);
 		pg_atomic_init_u64(&fw->errors, 0);
+		pg_atomic_init_u64(&fw->generation, 1);
 	}
 	fw_rules = ShmemInitHash("sql_firewall rules", table_size(),
 #if PG_VERSION_NUM < 190000
@@ -747,6 +749,7 @@ fw_store_load(const FwRule *rules, uint64 count)
 		entry->day = rule->day;
 	}
 
+	pg_atomic_fetch_add_u64(&fw->generation, 1);
 	LWLockRelease(fw->lock);
 
 	return dropped;
@@ -1211,18 +1214,27 @@ fw_store_count_checks(const char *dbname, const char *rolename, uint32 checks)
 
 /* ---------------- for templates ---------------- */
 
+/* Changes whenever the rules may have. */
+uint64
+fw_store_generation(void)
+{
+	return pg_atomic_read_u64(&fw->generation);
+}
+
 /*
  * Copy up to limit split rules, approved or refused: those of one owner and
- * base, or with owner NULL all of them.
+ * base, or with owner NULL all of them.  *refused tells whether any of them,
+ * copied or not, is refused.
  */
 int
 fw_store_members(const FwKey *owner, const uint8 *base, FwMember *members,
-				 int limit)
+				 int limit, bool *refused)
 {
 	HASH_SEQ_STATUS seq;
 	FwEntry    *entry;
 	int			n = 0;
 
+	*refused = false;
 	LWLockAcquire(fw->lock, LW_SHARED);
 	hash_seq_init(&seq, fw_rules);
 	while ((entry = hash_seq_search(&seq)) != NULL)
@@ -1234,16 +1246,16 @@ fw_store_members(const FwKey *owner, const uint8 *base, FwMember *members,
 					 sizeof(NameData)) != 0 ||
 			  memcmp(entry->split.base, base, FW_DIGEST_LEN) != 0)))
 			continue;
+		if (entry->status == FW_REFUSED)
+			*refused = true;
+		if (n == limit)
+			continue;
 		members[n].key = entry->key;
 		members[n].split = entry->split;
 		members[n].day = entry->day;
 		members[n].flagged = entry->checks != 0;
 		members[n].refused = entry->status == FW_REFUSED;
-		if (++n == limit)
-		{
-			hash_seq_term(&seq);
-			break;
-		}
+		n++;
 	}
 	LWLockRelease(fw->lock);
 

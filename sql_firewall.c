@@ -242,7 +242,7 @@ reject(const char *reason, FwKind kind, const FwKey *key, const char *text,
 		fw_violation("Prohibited SQL statement", detail);
 	else
 		ereport(LOG,
-				(errmsg("sql_firewall guard let a statement run that a check fired on"),
+				(errmsg("sql_firewall let a statement run that a check fired on"),
 				 errdetail_log("%s", detail),
 				 errhidestmt(true)));
 }
@@ -488,11 +488,17 @@ template_refusal(const Record *record, const Statement *statement)
 {
 	FwKey		parent;
 	int			confirmations;
+	FwVerdict	verdict;
 
 	if (!record->split.split)
 		return "not split";
 	if (record->risks & ~(FW_RISK_ASSESSED | FW_TRAITS))
 		return "flagged";
+
+	/* a refusal of any rule of the base turns parents off too */
+	verdict = fw_template_match(&record->key, &record->split, &confirmations);
+	if (verdict == FW_TPL_REFUSED)
+		return "refused";
 
 	/* a person approved exactly this base with these filters */
 	parent = record->key;
@@ -503,7 +509,7 @@ template_refusal(const Record *record, const Statement *statement)
 	if (fw_store_check(&parent) == FW_ALLOWED)
 		return NULL;
 
-	switch (fw_template_match(&record->key, &record->split, &confirmations))
+	switch (verdict)
 	{
 		case FW_TPL_NONE:
 			return "no template";
@@ -673,14 +679,20 @@ check_statement(FwKind kind, const uint8 *digest, uint32 risks,
 
 	/* the log-only form of templates: what enforcing would let through */
 	if (fw_mode == FW_MODE_PERMISSIVE && check == FW_NO_RULE &&
-		kind == FW_KIND_QUERY && template_refusal(record, statement) == NULL)
+		kind == FW_KIND_QUERY)
 	{
-		note_recent("a template would allow it", kind, &record->key, text,
-					checks, false);
-		ereport(LOG,
-				(errmsg("sql_firewall: a template would allow this statement: %s",
-						fw_normalize(text)),
-				 errhidestmt(true)));
+		const char *reason = template_refusal(record, statement);
+
+		/* no table is enabled at first, and what would fit is wanted then */
+		if (reason == NULL || strcmp(reason, "table not enabled") == 0)
+		{
+			reason = reason == NULL ? "a template would allow it" :
+				"a template would allow it, if its tables were enabled";
+			note_recent(reason, kind, &record->key, text, checks, false);
+			ereport(LOG,
+					(errmsg("sql_firewall: %s: %s", reason, fw_normalize(text)),
+					 errhidestmt(true)));
+		}
 	}
 
 	/* this has to outlive the statement's own transaction, for VACUUM */
@@ -865,9 +877,17 @@ check_explained(QueryDesc *queryDesc)
 	statement.functions = functions;
 	collect_uses(&statement);
 	checks = unknown_checks(&key, &statement);
-	if (checks & guard_mask())
+	if (!(checks & guard_mask()))
+		return;
+	if (fw_mode == FW_MODE_GUARD)
 		reject("blocked by guard", FW_KIND_QUERY, &key,
 			   statement_text(&statement), checks, true);
+	else
+	{
+		count_checks(GetUserNameFromId(GetUserId(), false), checks);
+		reject("no matching rule, guard would block", FW_KIND_QUERY, &key,
+			   statement_text(&statement), checks, false);
+	}
 }
 
 /*
@@ -894,7 +914,8 @@ fw_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	{
 		if (!(eflags & EXEC_FLAG_EXPLAIN_ONLY))
 			check_query(queryDesc, &record);
-		else if (explaining_missed && fw_mode == FW_MODE_GUARD)
+		else if (explaining_missed &&
+				 (fw_mode == FW_MODE_GUARD || fw_mode == FW_MODE_PERMISSIVE))
 			check_explained(queryDesc);
 	}
 

@@ -89,7 +89,7 @@ typedef enum FwMode
 #define FW_TRAITS					0x1C00
 
 /* counted apart, per database, role and check; 0 is a statement without rule */
-#define FW_MAX_COUNTS	1000
+#define FW_MAX_COUNTS	10000
 
 typedef enum FwKind
 {
@@ -268,8 +268,11 @@ typedef struct FwMember
 	bool		refused;
 } FwMember;
 
-/* rules of one owner and base that a template is formed from, at most */
-#define FW_MAX_GROUP	200
+/*
+ * Rules of one owner and base that a template is formed from.  With more there
+ * is no template: forming one takes time cubic in their number.
+ */
+#define FW_MAX_GROUP	64
 
 typedef struct FwTemplateInfo
 {
@@ -349,7 +352,8 @@ extern uint32 fw_store_load(const FwRule *rules, uint64 count);
 extern void fw_store_synced(void);
 extern void fw_store_note_recent(const FwRecent *recent);
 extern int	fw_store_members(const FwKey *owner, const uint8 *base,
-							 FwMember *members, int limit);
+							 FwMember *members, int limit, bool *refused);
+extern uint64 fw_store_generation(void);
 extern int	fw_store_recent(FwRecent *recent);
 extern void fw_store_stats(FwStats *stats);
 extern void fw_object_key(FwObjectKey *key, const FwKey *owner,
