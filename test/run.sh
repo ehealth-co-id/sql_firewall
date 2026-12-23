@@ -991,6 +991,71 @@ allowed 'refuse: allowed again' -U app -c 'SELECT v FROM gt WHERE id = 2'
 mode disabled
 sql -c 'SELECT sql_firewall_reset()' >/dev/null
 
+# Templates and parents allow variations of approved queries when enforcing.
+mode disabled
+sql -c 'SELECT sql_firewall_reset()' >/dev/null
+sql -c 'CREATE TABLE tpl (id int, v text, a int, b int, c int, d int)' -c 'GRANT ALL ON tpl TO app' >/dev/null
+q() { printf 'SELECT v FROM tpl WHERE %s' "$1"; }
+ids() { printf 'SELECT id FROM tpl WHERE %s' "$1"; }
+mode learning
+for f in 'a = 1' 'a = 1 AND b = 1' 'a = 1 AND c = 1' 'a = 1 AND b = 1 AND d = 1' 'a = 1 AND c = 1 AND d = 1' \
+	'a = 1 AND b = 1 AND c = 1' 'a = 1 AND b = 1 AND c = 1 AND d = 1'; do
+	sql -U app -c "$(q "$f")" >/dev/null
+done
+for f in 'a = 1 AND b = 1' 'a = 1 AND c = 1' 'a = 1 AND d = 1'; do sql -U app -c "$(ids "$f")" >/dev/null; done
+settle
+# approved_on DAYS_AGO QUERY, the query as stored
+approved_on() { sql -c "UPDATE sql_firewall.statements SET decided_at = now() - interval '$1 days' WHERE convert_from(query, 'UTF8') = '$2'" >/dev/null; }
+sql -c "UPDATE sql_firewall.statements SET decided_at = now() - interval '3 days'" >/dev/null
+approved_on 2 "$(q 'a = ? AND b = ? AND c = ?')"
+sleep 2
+mode disabled
+state() { off -c "SELECT state FROM sql_firewall.templates WHERE example LIKE 'SELECT v FROM tpl%'"; }
+equals 'template: one confirmation is not enough' "$(state)" 'unconfirmed, 1 of 2'
+approved_on 1 "$(q 'a = ? AND b = ? AND c = ? AND d = ?')"
+sleep 2
+equals 'template: confirmed by two later rules' "$(state)" confirmed
+mode enforcing
+blocked 'template: a table must be enabled' -U app -c "$(q 'a = 2 AND d = 2')"
+equals 'template: the log says why' "$(grep -c 'no matching rule (template: table not enabled)' /tmp/server.log | grep -c '^[1-9]')" 1
+mode disabled
+sql -c "UPDATE sql_firewall.objects SET templates = true WHERE name = 'public.tpl'" >/dev/null
+sql -c "SELECT sql_firewall_delete(dbname, rolename, digest) FROM sql_firewall.statements WHERE status = 'pending'" >/dev/null
+sleep 2
+# In permissive what a template would allow is only reported.
+mode permissive
+sql -U app -c "$(q 'a = 2 AND d = 2')" >/dev/null
+equals 'template: would allow, reported' \
+	"$(off -c "SELECT count(*) FROM sql_firewall.sql_firewall_recent WHERE reason = 'a template would allow it'")" 1
+equals 'template: what it allows is observed, not approved' "$(row status "$(q 'a = ? AND d = ?')")" observed
+mode enforcing
+allowed 'template: a new combination' -U app -c "$(q 'a = 2 AND d = 2')"
+allowed 'template: order does not matter' -U app -c "$(q 'd = 2 AND a = 2')"
+blocked 'template: the shared filter is required' -U app -c "$(q 'd = 2')"
+blocked 'template: no WHERE' -U app -c 'SELECT v FROM tpl'
+blocked 'template: an unsupported filter' -U app -c "$(q "a = 2 AND v = 'x'")"
+blocked 'template: a flagged statement' -U app -c "$(q 'a = 2 AND d = 2 OR 1 = 1')"
+blocked 'template: another base' -U app -c 'SELECT v, v FROM tpl WHERE a = 2'
+mode disabled
+equals 'parent: proposed for filters with nothing else in common' \
+	"$(sql -c "SELECT parent_possible, shared_filters, rules FROM sql_firewall.templates WHERE example LIKE 'SELECT id FROM tpl%'")" 't|1|3'
+mode enforcing
+blocked 'parent: not allowed until approved' -U app -c "$(ids 'a = 2')"
+mode disabled
+equals 'parent: approve' "$(sql -c "SELECT sql_firewall_approve_parent(dbname, rolename, base) FROM sql_firewall.templates WHERE example LIKE 'SELECT id FROM tpl%'")" t
+sleep 2
+mode enforcing
+allowed 'parent: the shared filters alone' -U app -c "$(ids 'a = 2')"
+blocked 'parent: and nothing wider' -U app -c "$(ids 'a = 2 AND b = 2 AND c = 2')"
+mode disabled
+sql -c "SELECT sql_firewall_refuse(dbname, rolename, digest) FROM sql_firewall.statements WHERE convert_from(query, 'UTF8') = '$(q 'a = ? AND c = ?')'" >/dev/null
+sleep 2
+mode enforcing
+blocked 'template: refusing one rule turns it off' -U app -c "$(q 'a = 2 AND d = 2')"
+mode disabled
+sql -c 'SELECT sql_firewall_reset()' >/dev/null
+equals 'reset: parents too' "$(sql -c 'SELECT count(*) FROM sql_firewall.parents')" 0
+
 # emergency_off wins over a role's own mode, in sessions already open.
 sql -c 'CREATE ROLE strict LOGIN' -c 'ALTER ROLE strict SET sql_firewall.firewall = enforcing' >/dev/null
 settle

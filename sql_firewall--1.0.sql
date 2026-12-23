@@ -72,6 +72,7 @@ CREATE TABLE sql_firewall.objects (
         CHECK (action IN ('select', 'insert', 'update', 'delete', 'function')),
     name text NOT NULL,         -- qualified, quoted where SQL needs it
     columns text[] NOT NULL DEFAULT '{}',   -- of a table; '*' is a whole row
+    templates boolean NOT NULL DEFAULT false,   -- may templates allow on it?
     first_used date NOT NULL DEFAULT (now() AT TIME ZONE 'UTC'),
     columns_changed date NOT NULL DEFAULT (now() AT TIME ZONE 'UTC'),
     PRIMARY KEY (dbname, rolename, action, name)
@@ -81,6 +82,24 @@ CREATE TRIGGER changed
     AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON sql_firewall.objects
     FOR EACH STATEMENT EXECUTE FUNCTION sql_firewall.rules_changed();
 ALTER TABLE sql_firewall.objects ENABLE ALWAYS TRIGGER changed;
+
+-- Bases whose shared filters a person approved without the others.
+CREATE TABLE sql_firewall.parents (
+    dbname name NOT NULL,
+    rolename name NOT NULL,
+    base bytea NOT NULL CHECK (octet_length(base) = 32),
+    filters bytea[] NOT NULL,
+    fingerprint_version int NOT NULL,
+    pg_version int NOT NULL,
+    decided_by name,
+    decided_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (dbname, rolename, base, filters, fingerprint_version, pg_version)
+);
+SELECT pg_catalog.pg_extension_config_dump('sql_firewall.parents', '');
+CREATE TRIGGER changed
+    AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON sql_firewall.parents
+    FOR EACH STATEMENT EXECUTE FUNCTION sql_firewall.rules_changed();
+ALTER TABLE sql_firewall.parents ENABLE ALWAYS TRIGGER changed;
 
 -- Register functions.
 CREATE FUNCTION sql_firewall_reset()
@@ -247,6 +266,45 @@ CREATE VIEW sql_firewall.review AS
          array_agg(w.digest) AS digests
   FROM waiting w
   GROUP BY w.dbname, w.rolename, w.status, w.uses, w.checks;
+
+-- Templates: what the approved rules of an owner and base amount to.  They allow
+-- only in enforcing, on tables whose objects row has templates set.
+CREATE FUNCTION sql_firewall_templates(
+    OUT dbname name,
+    OUT rolename name,
+    OUT base bytea,
+    OUT rules int,
+    OUT shared_filters int,
+    OUT confirmations int,
+    OUT confirmed_on date,
+    OUT state text,
+    OUT parent_possible boolean,
+    OUT digests bytea[]
+)
+RETURNS SETOF record
+AS 'MODULE_PATHNAME'
+LANGUAGE C STRICT VOLATILE;
+REVOKE ALL ON FUNCTION sql_firewall_templates() FROM PUBLIC;
+
+-- With an approved statement as an example, and how many unapproved ones of the
+-- same base were seen, which tells whether a confirmed template is used.
+CREATE VIEW sql_firewall.templates AS
+  SELECT t.*,
+         (SELECT convert_from(s.query, pg_encoding_to_char(s.encoding))
+          FROM sql_firewall.statements s
+          WHERE s.dbname = t.dbname AND s.rolename = t.rolename
+            AND s.base = t.base AND s.status = 'approved' LIMIT 1) AS example,
+         (SELECT count(*) FROM sql_firewall.statements s
+          WHERE s.dbname = t.dbname AND s.rolename = t.rolename
+            AND s.base = t.base AND s.status = 'observed') AS observed
+  FROM sql_firewall_templates() t;
+
+CREATE FUNCTION sql_firewall_approve_parent(dbname name, rolename name, base bytea)
+RETURNS boolean
+AS 'MODULE_PATHNAME'
+LANGUAGE C STRICT
+SET search_path = pg_catalog, pg_temp;
+REVOKE ALL ON FUNCTION sql_firewall_approve_parent(name, name, bytea) FROM PUBLIC;
 
 -- Manage single rules.
 CREATE FUNCTION sql_firewall_approve(dbname name, rolename name, digest bytea)

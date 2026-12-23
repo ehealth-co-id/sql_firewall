@@ -20,6 +20,7 @@
 #include "miscadmin.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
+#include "utils/date.h"
 #include "utils/guc.h"
 #include "utils/timestamp.h"
 #include "utils/lsyscache.h"
@@ -43,6 +44,8 @@ PG_FUNCTION_INFO_V1(sql_firewall_stat_reset);
 PG_FUNCTION_INFO_V1(sql_firewall_check_counts);
 PG_FUNCTION_INFO_V1(sql_firewall_recent);
 PG_FUNCTION_INFO_V1(sql_firewall_status);
+PG_FUNCTION_INFO_V1(sql_firewall_templates);
+PG_FUNCTION_INFO_V1(sql_firewall_approve_parent);
 
 typedef struct RulesState
 {
@@ -79,6 +82,10 @@ put_rule(const FwKey *key, FwStatus status, const char *query, int encoding,
 	bool		nulls[RULES_COLS] = {false};
 	bool		visible = state->is_superuser ||
 		strcmp(NameStr(key->rolename), state->rolename) == 0;
+
+	/* listed by the view of parents, not here */
+	if (key->kind == FW_KIND_PARENT)
+		return;
 
 	values[0] = NameGetDatum(&key->dbname);
 	values[1] = NameGetDatum(&key->rolename);
@@ -216,6 +223,92 @@ sql_firewall_status(PG_FUNCTION_ARGS)
 	values[9] = Int32GetDatum(stats.objects);
 	values[10] = Int32GetDatum(stats.columns);
 	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(desc, values, nulls)));
+}
+
+static int
+compare_members(const void *a, const void *b)
+{
+	const FwMember *x = a;
+	const FwMember *y = b;
+	int			cmp = memcmp(&x->key, &y->key, offsetof(FwKey, kind));
+
+	return cmp != 0 ? cmp : memcmp(x->split.base, y->split.base,
+								   FW_DIGEST_LEN);
+}
+
+static Datum
+bytes(const uint8 *data)
+{
+	bytea	   *result = palloc(VARHDRSZ + FW_DIGEST_LEN);
+
+	SET_VARSIZE(result, VARHDRSZ + FW_DIGEST_LEN);
+	memcpy(VARDATA(result), data, FW_DIGEST_LEN);
+	return PointerGetDatum(result);
+}
+
+/* One row for each owner and base that has more than one rule. */
+Datum
+sql_firewall_templates(PG_FUNCTION_ARGS)
+{
+	ReturnSetInfo *rsinfo;
+	FwMember   *members;
+	int			limit;
+	int			count;
+
+	fw_require_loaded();
+	InitMaterializedSRF(fcinfo, 0);
+	rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+	limit = fw_max_rules + FW_MAX_REFUSED;
+	members = palloc_extended((Size) limit * sizeof(FwMember), MCXT_ALLOC_HUGE);
+	count = fw_store_members(NULL, NULL, members, limit);
+	qsort(members, count, sizeof(FwMember), compare_members);
+
+	for (int first = 0, next; first < count; first = next)
+	{
+		FwTemplateInfo info;
+		Datum		values[10];
+		bool		nulls[10] = {false};
+		Datum	   *digests;
+		int			n;
+		int			size;
+
+		for (next = first + 1; next < count &&
+			 compare_members(&members[first], &members[next]) == 0; next++)
+			;
+		n = next - first;
+		if (n < 2)
+			continue;
+		/* the same cap as matching has */
+		size = Min(n, FW_MAX_GROUP);
+		fw_template_describe(&members[first], size, &info);
+		digests = palloc(size * sizeof(Datum));
+		for (int i = 0; i < size; i++)
+			digests[i] = bytes(members[first + i].key.digest);
+
+		values[0] = NameGetDatum(&members[first].key.dbname);
+		values[1] = NameGetDatum(&members[first].key.rolename);
+		values[2] = bytes(members[first].split.base);
+		values[3] = Int32GetDatum(info.rules);
+		values[4] = Int32GetDatum(info.core.nfilters);
+		values[5] = Int32GetDatum(info.confirmations);
+		if (info.confirmations >= 2)
+			values[6] = DateADTGetDatum(info.confirmed_day);
+		else
+			nulls[6] = true;
+		values[7] = CStringGetTextDatum(info.refused ? "refused" :
+										info.rules < 2 ? "flagged" :
+										info.core.nfilters == 0 ? "no shared filter" :
+										info.confirmations < 2 ?
+										psprintf("unconfirmed, %d of 2",
+												 info.confirmations) :
+										"confirmed");
+		values[8] = BoolGetDatum(info.parent && !info.refused);
+		values[9] = PointerGetDatum(construct_array(digests, size, BYTEAOID,
+													-1, false, TYPALIGN_INT));
+		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values,
+							 nulls);
+	}
+	return (Datum) 0;
 }
 
 Datum
@@ -470,6 +563,57 @@ sql_firewall_refuse(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(decide(fcinfo, "sql_firewall_refuse", "refused"));
 }
 
+/*
+ * Approve the core of a template alone: exactly its base with exactly those
+ * filters.  Returns false if it already was.
+ */
+Datum
+sql_firewall_approve_parent(PG_FUNCTION_ARGS)
+{
+	FwKey		key;
+	FwMember   *members;
+	FwTemplateInfo info;
+	Oid			types[6] = {NAMEOID, NAMEOID, BYTEAOID, BYTEAARRAYOID, INT4OID,
+	INT4OID};
+	Datum		values[6];
+	Datum		filters[FW_MAX_FILTERS];
+	int			count;
+
+	require_writable("sql_firewall_approve_parent");
+	key_from_arguments(fcinfo, &key);
+	members = palloc(FW_MAX_GROUP * sizeof(FwMember));
+	/* the third argument is the base */
+	count = fw_store_members(&key, key.digest, members, FW_MAX_GROUP);
+	fw_template_describe(members, count, &info);
+	if (!info.parent || info.refused)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("sql_firewall proposes no parent for that base"),
+				 errdetail("It takes 3 approved rules that share a filter and have no other in common, and none refused."),
+				 errhint("See sql_firewall.templates.")));
+
+	for (int i = 0; i < info.core.nfilters; i++)
+	{
+		bytea	   *filter = palloc(VARHDRSZ + FW_DIGEST_LEN);
+
+		SET_VARSIZE(filter, VARHDRSZ + FW_DIGEST_LEN);
+		memcpy(VARDATA(filter), info.core.filters[i], FW_DIGEST_LEN);
+		filters[i] = PointerGetDatum(filter);
+	}
+	values[0] = NameGetDatum(&key.dbname);
+	values[1] = NameGetDatum(&key.rolename);
+	values[2] = PG_GETARG_DATUM(2);
+	values[3] = PointerGetDatum(construct_array(filters, info.core.nfilters,
+												BYTEAOID, -1, false,
+												TYPALIGN_INT));
+	values[4] = Int32GetDatum(FW_ENCODING_VERSION);
+	values[5] = Int32GetDatum(PG_VERSION_NUM / 10000);
+	PG_RETURN_BOOL(run("INSERT INTO sql_firewall.parents (dbname, rolename, "
+					   "base, filters, fingerprint_version, pg_version, decided_by) "
+					   "VALUES ($1, $2, $3, $4, $5, $6, current_user) "
+					   "ON CONFLICT DO NOTHING", 6, types, values) > 0);
+}
+
 /* Delete a rule of any status.  Returns false if there was none. */
 Datum
 sql_firewall_delete(PG_FUNCTION_ARGS)
@@ -510,6 +654,7 @@ sql_firewall_reset(PG_FUNCTION_ARGS)
 	fw_store_forget_objects();
 	(void) run("DELETE FROM sql_firewall.statements", 0, NULL, NULL);
 	(void) run("DELETE FROM sql_firewall.objects", 0, NULL, NULL);
+	(void) run("DELETE FROM sql_firewall.parents", 0, NULL, NULL);
 	PG_RETURN_VOID();
 }
 

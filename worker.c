@@ -53,6 +53,7 @@ static bool reload_rules = true;
 static bool reload_objects = true;
 static Oid	rules_oid = InvalidOid;
 static Oid	objects_oid = InvalidOid;
+static Oid	parents_oid = InvalidOid;
 
 /* Trigger on the rule table: tell the loader, here and on standbys. */
 Datum
@@ -71,7 +72,7 @@ sql_firewall_rules_changed(PG_FUNCTION_ARGS)
 static void
 invalidated(Datum arg, Oid relid)
 {
-	if (relid == InvalidOid || relid == rules_oid)
+	if (relid == InvalidOid || relid == rules_oid || relid == parents_oid)
 		reload_rules = true;
 	if (relid == InvalidOid || relid == objects_oid)
 		reload_objects = true;
@@ -130,7 +131,9 @@ table_exists(void)
 		return false;
 	rules_oid = get_relname_relid("statements", schema);
 	objects_oid = get_relname_relid("objects", schema);
-	return OidIsValid(rules_oid) && OidIsValid(objects_oid);
+	parents_oid = get_relname_relid("parents", schema);
+	return OidIsValid(rules_oid) && OidIsValid(objects_oid) &&
+		OidIsValid(parents_oid);
 }
 
 static void
@@ -156,6 +159,94 @@ column(uint64 row, int number)
 
 	return SPI_getbinval(SPI_tuptable->vals[row], SPI_tuptable->tupdesc,
 						 number, &isnull);
+}
+
+static bool
+is_null(uint64 row, int number)
+{
+	bool		isnull;
+
+	(void) SPI_getbinval(SPI_tuptable->vals[row], SPI_tuptable->tupdesc,
+						 number, &isnull);
+	return isnull;
+}
+
+/* The filters in an array, at most FW_MAX_FILTERS; returns how many, or -1. */
+static int
+read_filters(uint64 row, int number, uint8 filters[][FW_DIGEST_LEN])
+{
+	Datum	   *elements;
+	bool	   *nulls;
+	int			count;
+
+	deconstruct_array(DatumGetArrayTypeP(column(row, number)), BYTEAOID, -1,
+					  false, TYPALIGN_INT, &elements, &nulls, &count);
+	if (count > FW_MAX_FILTERS)
+		return -1;
+	for (int i = 0; i < count; i++)
+	{
+		bytea	   *filter = nulls[i] ? NULL : DatumGetByteaPP(elements[i]);
+
+		if (!filter || VARSIZE_ANY_EXHDR(filter) != FW_DIGEST_LEN)
+			return -1;
+		memcpy(filters[i], VARDATA_ANY(filter), FW_DIGEST_LEN);
+	}
+	return count;
+}
+
+/* The parts of a split statement, from its base and filters columns. */
+static void
+read_split(uint64 row, int base_column, int filters_column, FwSplit *split)
+{
+	bytea	   *base;
+	int			count;
+
+	memset(split, 0, sizeof(*split));
+	if (is_null(row, base_column))
+		return;
+	base = DatumGetByteaPP(column(row, base_column));
+	count = read_filters(row, filters_column, split->filters);
+	if (count < 0 || VARSIZE_ANY_EXHDR(base) != FW_DIGEST_LEN)
+		return;
+	memcpy(split->base, VARDATA_ANY(base), FW_DIGEST_LEN);
+	split->nfilters = count;
+	split->split = true;
+}
+
+/* Append the approved parents to the rules, each under a digest of its parts. */
+static uint64
+add_parents(FwRule **rules, uint64 count, Oid *types, Datum *values)
+{
+	uint64		parents;
+
+	if (SPI_execute_with_args("SELECT dbname, rolename, base, filters "
+							  "FROM sql_firewall.parents "
+							  "WHERE fingerprint_version = $1 AND pg_version = $2",
+							  2, types, values, NULL, false, 0) != SPI_OK_SELECT)
+		elog(ERROR, "sql_firewall could not read the parents");
+	parents = SPI_processed;
+	if (parents == 0)
+		return count;
+	*rules = repalloc_huge(*rules, (count + parents) * sizeof(FwRule));
+	for (uint64 i = 0; i < parents; i++)
+	{
+		FwRule	   *rule = &(*rules)[count];
+		FwSplit		split;
+
+		read_split(i, 3, 4, &split);
+		if (!split.split)
+			continue;
+		memset(rule, 0, sizeof(*rule));
+		namestrcpy(&rule->key.dbname, NameStr(*DatumGetName(column(i, 1))));
+		namestrcpy(&rule->key.rolename, NameStr(*DatumGetName(column(i, 2))));
+		rule->key.kind = FW_KIND_PARENT;
+		fw_parent_digest(split.base, (const uint8 *) split.filters,
+						 split.nfilters, rule->key.digest);
+		rule->encoding = GetDatabaseEncoding();
+		rule->query = "";
+		count++;
+	}
+	return count;
 }
 
 /*
@@ -190,7 +281,8 @@ load(void)
 
 	/* refused rows first, so that sql_firewall.max never leaves one out */
 	if (SPI_execute_with_args("SELECT dbname, rolename, kind, digest, encoding, query, "
-							  "status = 'refused' "
+							  "status = 'refused', base, filters, checks <> '{}', "
+							  "coalesce(decided_at::date - date '2000-01-01', 0) "
 							  "FROM sql_firewall.statements "
 							  "WHERE status IN ('approved', 'refused') AND "
 							  "fingerprint_version = $1 AND pg_version = $2 "
@@ -214,8 +306,10 @@ load(void)
 		rule->key.kind = DatumGetInt32(column(i, 3));
 		rule->encoding = DatumGetInt32(column(i, 5));
 		rule->refused = DatumGetBool(column(i, 7));
-		rule->checks = 0;
-		memset(&rule->split, 0, sizeof(rule->split));
+		/* a flagged rule takes no part in templates */
+		rule->checks = DatumGetBool(column(i, 10)) ? FW_RISK_ASSESSED : 0;
+		read_split(i, 8, 9, &rule->split);
+		rule->day = DatumGetInt32(column(i, 11));
 		if (VARSIZE_ANY_EXHDR(digest) != FW_DIGEST_LEN ||
 			!PG_VALID_BE_ENCODING(rule->encoding))
 			continue;
@@ -224,6 +318,7 @@ load(void)
 		rule->query_len = VARSIZE_ANY_EXHDR(query);
 		usable++;
 	}
+	usable = add_parents(&rules, usable, types, values);
 	dropped = fw_store_load(rules, usable);
 
 	if (skipped != reported_skipped && skipped > 0)
@@ -255,7 +350,7 @@ load_objects(void)
 	/* sealed: no new column for that many days */
 	if (SPI_execute_with_args("SELECT dbname, rolename, action, name, "
 							  "columns <> '{}' AND columns_changed <= "
-							  "(now() AT TIME ZONE 'UTC')::date - $1 "
+							  "(now() AT TIME ZONE 'UTC')::date - $1, templates "
 							  "FROM sql_firewall.objects",
 							  1, types, values, NULL, false, 0) != SPI_OK_SELECT)
 		elog(ERROR, "sql_firewall could not read the known objects");
@@ -279,6 +374,7 @@ load_objects(void)
 			{
 				fw_object_key(&objects[usable].key, &owner, a, utf8);
 				objects[usable].sealed = DatumGetBool(column(i, 5));
+				objects[usable].templated = DatumGetBool(column(i, 6));
 				usable++;
 			}
 	}

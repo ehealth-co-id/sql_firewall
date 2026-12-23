@@ -94,7 +94,8 @@ typedef enum FwMode
 typedef enum FwKind
 {
 	FW_KIND_QUERY,
-	FW_KIND_UTILITY
+	FW_KIND_UTILITY,
+	FW_KIND_PARENT				/* a base and filters that a person approved */
 } FwKind;
 
 /*
@@ -126,7 +127,8 @@ typedef struct FwEntry
 	bool		seen;			/* used by fw_store_load() */
 	pg_atomic_uint64 calls;
 	uint32		checks;			/* FW_RISK_*, of a learned rule */
-	FwSplit		split;			/* of a learned rule */
+	FwSplit		split;			/* of a learned or loaded rule */
+	int32		day;			/* approved, in days since 2000 */
 	int			encoding;		/* encoding of query[] */
 	char		query[FLEXIBLE_ARRAY_MEMBER];	/* for display only */
 } FwEntry;
@@ -166,8 +168,9 @@ typedef struct FwRule
 {
 	FwKey		key;
 	bool		refused;
-	uint32		checks;			/* only of one to be saved */
-	FwSplit		split;			/* the same */
+	uint32		checks;			/* to be saved; of a loaded one, if flagged */
+	FwSplit		split;
+	int32		day;
 	int			encoding;
 	const char *query;
 	int			query_len;
@@ -203,6 +206,7 @@ typedef struct FwObject
 {
 	FwObjectKey key;
 	bool		sealed;			/* a column not known is worth a report */
+	bool		templated;		/* templates may allow statements on it */
 } FwObject;
 
 typedef struct FwCountKey
@@ -254,6 +258,46 @@ typedef struct FwStats
 	int			columns;
 } FwStats;
 
+/* A split rule, as templates see it */
+typedef struct FwMember
+{
+	FwKey		key;
+	FwSplit		split;
+	int32		day;
+	bool		flagged;
+	bool		refused;
+} FwMember;
+
+/* rules of one owner and base that a template is formed from, at most */
+#define FW_MAX_GROUP	200
+
+typedef struct FwTemplateInfo
+{
+	int			rules;			/* unflagged ones */
+	FwSplit		core;			/* the filters they all have */
+	int			confirmations;
+	int32		confirmed_day;
+	bool		refused;
+	bool		parent;			/* the core alone could be approved */
+} FwTemplateInfo;
+
+typedef enum FwVerdict
+{
+	FW_TPL_NONE,				/* fewer than two rules, or nothing shared */
+	FW_TPL_REFUSED,
+	FW_TPL_UNSUPPORTED,
+	FW_TPL_UNCONFIRMED,
+	FW_TPL_FITS
+} FwVerdict;
+
+/* template.c */
+extern void fw_template_describe(const FwMember *members, int count,
+								 FwTemplateInfo *info);
+extern FwVerdict fw_template_match(const FwKey *owner, const FwSplit *split,
+								   int *confirmations);
+extern void fw_parent_digest(const uint8 *base, const uint8 *filters,
+							 int count, uint8 *digest);
+
 /* GUC variables */
 extern bool fw_log_decisions;
 extern int	fw_mode;
@@ -284,7 +328,8 @@ extern bool fw_store_see(const FwKey *key, FwStatus status, const char *query,
 						 const FwSplit *split);
 extern uint32 fw_store_seen_checks(const FwKey *key);
 extern void fw_store_objects_known(const FwObjectKey *keys, int count,
-								   bool *known, bool *sealed);
+								   bool *known, bool *sealed,
+								   bool *templated);
 extern bool fw_store_columns_known(const FwObjectKey *object,
 								   const List *columns);
 extern void fw_store_count_checks(const char *dbname, const char *rolename,
@@ -303,6 +348,8 @@ extern void fw_store_saved(const FwRule *rules, int count);
 extern uint32 fw_store_load(const FwRule *rules, uint64 count);
 extern void fw_store_synced(void);
 extern void fw_store_note_recent(const FwRecent *recent);
+extern int	fw_store_members(const FwKey *owner, const uint8 *base,
+							 FwMember *members, int limit);
 extern int	fw_store_recent(FwRecent *recent);
 extern void fw_store_stats(FwStats *stats);
 extern void fw_object_key(FwObjectKey *key, const FwKey *owner,

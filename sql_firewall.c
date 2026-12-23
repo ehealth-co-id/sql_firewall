@@ -423,7 +423,7 @@ unknown_checks(const FwKey *key, const Statement *statement)
 
 			fw_object_key(&keys[i++], key, use->action, use->name);
 		}
-		fw_store_objects_known(keys, count, known, sealed);
+		fw_store_objects_known(keys, count, known, sealed, NULL);
 		i = 0;
 		foreach(lc, statement->uses)
 		{
@@ -453,6 +453,73 @@ count_checks(const char *rolename, uint32 checks)
 		fw_store_count_checks(dbname, rolename, checks);
 }
 
+/* Are all the tables of the statement enabled for templates? */
+static bool
+tables_templated(const FwKey *key, const Statement *statement)
+{
+	bool		any = false;
+	ListCell   *lc;
+
+	foreach(lc, statement->uses)
+	{
+		const FwUse *use = lfirst(lc);
+		FwObjectKey object;
+		bool		known,
+					sealed,
+					templated;
+
+		if (use->action == FW_USE_FUNCTION)
+			continue;
+		fw_object_key(&object, key, use->action, use->name);
+		fw_store_objects_known(&object, 1, &known, &sealed, &templated);
+		if (!templated)
+			return false;
+		any = true;
+	}
+	return any;
+}
+
+/*
+ * May a parent or a template allow a statement that has no rule?  NULL if so,
+ * otherwise why not.  Only statements that no check fires on ever match.
+ */
+static const char *
+template_refusal(const Record *record, const Statement *statement)
+{
+	FwKey		parent;
+	int			confirmations;
+
+	if (!record->split.split)
+		return "not split";
+	if (record->risks & ~(FW_RISK_ASSESSED | FW_TRAITS))
+		return "flagged";
+
+	/* a person approved exactly this base with these filters */
+	parent = record->key;
+	parent.kind = FW_KIND_PARENT;
+	fw_parent_digest(record->split.base,
+					 (const uint8 *) record->split.filters,
+					 record->split.nfilters, parent.digest);
+	if (fw_store_check(&parent) == FW_ALLOWED)
+		return NULL;
+
+	switch (fw_template_match(&record->key, &record->split, &confirmations))
+	{
+		case FW_TPL_NONE:
+			return "no template";
+		case FW_TPL_REFUSED:
+			return "refused";
+		case FW_TPL_UNSUPPORTED:
+			return "not enough support";
+		case FW_TPL_UNCONFIRMED:
+			return psprintf("unconfirmed, %d of 2", confirmations);
+		case FW_TPL_FITS:
+			break;
+	}
+	return tables_templated(&record->key, statement) ? NULL :
+		"table not enabled";
+}
+
 /*
  * Decide about a statement before it runs; digest is NULL if it has none.
  * The text is copied only if there is no rule.  In learning and permissive
@@ -467,6 +534,7 @@ check_statement(FwKind kind, const uint8 *digest, uint32 risks,
 	FwCheck		check;
 	uint32		checks;
 	bool		blocking;
+	const char *why = NULL;
 
 	record->query = NULL;
 	record->uses = NIL;
@@ -544,6 +612,25 @@ check_statement(FwKind kind, const uint8 *digest, uint32 risks,
 	record->missed = true;
 	blocking = fw_mode == FW_MODE_GUARD && (checks & guard_mask()) != 0;
 
+	/* when enforcing, a parent or a template may still allow it */
+	if (fw_mode == FW_MODE_ENFORCING && check == FW_NO_RULE &&
+		kind == FW_KIND_QUERY)
+	{
+		why = template_refusal(record, statement);
+		if (why == NULL)
+		{
+			log_decision("allowed by template", kind, digest, risks,
+						 statement);
+			/* noted as observed, so that a person sees what ran */
+			record->status = FW_OBSERVED;
+			old = MemoryContextSwitchTo(PortalContext ? PortalContext :
+										CurrentMemoryContext);
+			record->query = pstrdup(fw_normalize(text));
+			MemoryContextSwitchTo(old);
+			return;
+		}
+	}
+
 	/* a rejection never gets further, so note it now */
 	if (fw_mode == FW_MODE_ENFORCING || blocking)
 	{
@@ -571,7 +658,8 @@ check_statement(FwKind kind, const uint8 *digest, uint32 risks,
 	if (check == FW_IS_REFUSED)
 		reject("statement is refused", kind, &record->key, text, checks, true);
 	else if (fw_mode == FW_MODE_ENFORCING)
-		reject("no matching rule", kind, &record->key, text, checks, true);
+		reject(why ? psprintf("no matching rule (template: %s)", why) :
+			   "no matching rule", kind, &record->key, text, checks, true);
 	else if (blocking)
 		reject("blocked by guard", kind, &record->key, text, checks, true);
 	else if (fw_mode != FW_MODE_LEARNING &&
@@ -582,6 +670,18 @@ check_statement(FwKind kind, const uint8 *digest, uint32 risks,
 			   fw_mode == FW_MODE_PERMISSIVE);
 	else if (checks != 0 && fw_mode == FW_MODE_PERMISSIVE)
 		fw_count_warning();
+
+	/* the log-only form of templates: what enforcing would let through */
+	if (fw_mode == FW_MODE_PERMISSIVE && check == FW_NO_RULE &&
+		kind == FW_KIND_QUERY && template_refusal(record, statement) == NULL)
+	{
+		note_recent("a template would allow it", kind, &record->key, text,
+					checks, false);
+		ereport(LOG,
+				(errmsg("sql_firewall: a template would allow this statement: %s",
+						fw_normalize(text)),
+				 errhidestmt(true)));
+	}
 
 	/* this has to outlive the statement's own transaction, for VACUUM */
 	old = MemoryContextSwitchTo(PortalContext ? PortalContext :
@@ -631,7 +731,7 @@ learn_objects(const Record *record)
 		else
 		{
 			/* a sealed table action takes no more columns from traffic */
-			fw_store_objects_known(&key, 1, &known, &sealed);
+			fw_store_objects_known(&key, 1, &known, &sealed, NULL);
 			if (!known || sealed)
 				continue;
 		}

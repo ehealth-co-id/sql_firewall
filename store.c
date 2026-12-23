@@ -68,6 +68,7 @@ typedef struct ObjectEntry
 	bool		saved;			/* learned, and already inserted */
 	bool		seen;			/* used by fw_store_load_objects() */
 	bool		sealed;
+	bool		templated;
 } ObjectEntry;
 
 typedef struct ColumnEntry
@@ -229,6 +230,7 @@ new_entry(const FwKey *key, FwStatus status, const char *query, int len,
 	pg_atomic_init_u64(&entry->calls, 0);
 	entry->checks = 0;
 	memset(&entry->split, 0, sizeof(entry->split));
+	entry->day = 0;
 	fw->count[status]++;
 	if (status == FW_LEARNED)
 		fw->unsaved++;
@@ -733,13 +735,16 @@ fw_store_load(const FwRule *rules, uint64 count)
 			continue;
 		}
 		if (!entry)
-			new_entry(&rule->key, status, rule->query, rule->query_len,
-					  rule->encoding);
+			entry = new_entry(&rule->key, status, rule->query, rule->query_len,
+							  rule->encoding);
 		else
 		{
 			set_status(entry, status);
 			set_text(entry, rule->query, rule->query_len, rule->encoding);
 		}
+		entry->checks = rule->checks;
+		entry->split = rule->split;
+		entry->day = rule->day;
 	}
 
 	LWLockRelease(fw->lock);
@@ -771,7 +776,7 @@ new_object(const FwObjectKey *key)
 		return NULL;
 	entry = hash_search(fw_objects, key, HASH_ENTER, NULL);
 	entry->approved = entry->saved = entry->seen = false;
-	entry->sealed = false;
+	entry->sealed = entry->templated = false;
 	fw->objects++;
 	return entry;
 }
@@ -858,7 +863,7 @@ fw_store_saved_objects(const FwObject *objects, int count)
 /* Which of these are known, and of those, which are sealed? */
 void
 fw_store_objects_known(const FwObjectKey *keys, int count, bool *known,
-					   bool *sealed)
+					   bool *sealed, bool *templated)
 {
 	LWLockAcquire(fw->lock, LW_SHARED);
 	for (int i = 0; i < count; i++)
@@ -868,6 +873,8 @@ fw_store_objects_known(const FwObjectKey *keys, int count, bool *known,
 
 		known[i] = entry != NULL;
 		sealed[i] = entry != NULL && entry->sealed;
+		if (templated)
+			templated[i] = entry != NULL && entry->templated;
 	}
 	LWLockRelease(fw->lock);
 }
@@ -918,6 +925,7 @@ fw_store_load_objects(const FwObject *objects, uint64 count)
 			fw->unsaved_objects--;
 		entry->approved = true;
 		entry->sealed = objects[i].sealed;
+		entry->templated = objects[i].templated;
 	}
 	LWLockRelease(fw->lock);
 
@@ -1199,6 +1207,47 @@ fw_store_count_checks(const char *dbname, const char *rolename, uint32 checks)
 			add_count(&key);
 		}
 	LWLockRelease(fw->lock);
+}
+
+/* ---------------- for templates ---------------- */
+
+/*
+ * Copy up to limit split rules, approved or refused: those of one owner and
+ * base, or with owner NULL all of them.
+ */
+int
+fw_store_members(const FwKey *owner, const uint8 *base, FwMember *members,
+				 int limit)
+{
+	HASH_SEQ_STATUS seq;
+	FwEntry    *entry;
+	int			n = 0;
+
+	LWLockAcquire(fw->lock, LW_SHARED);
+	hash_seq_init(&seq, fw_rules);
+	while ((entry = hash_seq_search(&seq)) != NULL)
+	{
+		if (!is_loaded(entry->status) || !entry->split.split ||
+			(owner &&
+			 (memcmp(&entry->key.dbname, &owner->dbname, sizeof(NameData)) != 0 ||
+			  memcmp(&entry->key.rolename, &owner->rolename,
+					 sizeof(NameData)) != 0 ||
+			  memcmp(entry->split.base, base, FW_DIGEST_LEN) != 0)))
+			continue;
+		members[n].key = entry->key;
+		members[n].split = entry->split;
+		members[n].day = entry->day;
+		members[n].flagged = entry->checks != 0;
+		members[n].refused = entry->status == FW_REFUSED;
+		if (++n == limit)
+		{
+			hash_seq_term(&seq);
+			break;
+		}
+	}
+	LWLockRelease(fw->lock);
+
+	return n;
 }
 
 /* ---------------- for the views ---------------- */
