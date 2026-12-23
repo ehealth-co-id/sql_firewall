@@ -76,7 +76,8 @@ typedef enum FwMode
 #define FW_RISK_UNKNOWN_TABLE		0x80
 #define FW_RISK_UNKNOWN_FUNCTION	0x100
 #define FW_RISK_UNKNOWN_UTILITY		0x200
-#define FW_RISK_LAST				FW_RISK_UNKNOWN_UTILITY
+#define FW_RISK_UNKNOWN_COLUMN		0x2000
+#define FW_RISK_LAST				FW_RISK_UNKNOWN_COLUMN
 
 /*
  * What a statement does that keeps it from being listed for approval.  Not
@@ -201,6 +202,7 @@ typedef struct FwObjectKey
 typedef struct FwObject
 {
 	FwObjectKey key;
+	bool		sealed;			/* a column not known is worth a report */
 } FwObject;
 
 typedef struct FwCountKey
@@ -256,6 +258,7 @@ typedef struct FwStats
 extern bool fw_log_decisions;
 extern int	fw_mode;
 extern bool fw_emergency_off;
+extern int	fw_seal_after_days;
 extern int	fw_max_rules;
 extern int	fw_query_size;
 extern char *fw_sensitive_functions;
@@ -281,7 +284,9 @@ extern bool fw_store_see(const FwKey *key, FwStatus status, const char *query,
 						 const FwSplit *split);
 extern uint32 fw_store_seen_checks(const FwKey *key);
 extern void fw_store_objects_known(const FwObjectKey *keys, int count,
-								   bool *known);
+								   bool *known, bool *sealed);
+extern bool fw_store_columns_known(const FwObjectKey *object,
+								   const List *columns);
 extern void fw_store_count_checks(const char *dbname, const char *rolename,
 								  uint32 checks);
 extern bool fw_store_seen_again(const FwKey *key, FwStatus status,

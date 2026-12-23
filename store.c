@@ -67,6 +67,7 @@ typedef struct ObjectEntry
 	bool		approved;		/* in the table */
 	bool		saved;			/* learned, and already inserted */
 	bool		seen;			/* used by fw_store_load_objects() */
+	bool		sealed;
 } ObjectEntry;
 
 typedef struct ColumnEntry
@@ -770,6 +771,7 @@ new_object(const FwObjectKey *key)
 		return NULL;
 	entry = hash_search(fw_objects, key, HASH_ENTER, NULL);
 	entry->approved = entry->saved = entry->seen = false;
+	entry->sealed = false;
 	fw->objects++;
 	return entry;
 }
@@ -853,13 +855,20 @@ fw_store_saved_objects(const FwObject *objects, int count)
 	LWLockRelease(fw->lock);
 }
 
-/* Which of these are known? */
+/* Which of these are known, and of those, which are sealed? */
 void
-fw_store_objects_known(const FwObjectKey *keys, int count, bool *known)
+fw_store_objects_known(const FwObjectKey *keys, int count, bool *known,
+					   bool *sealed)
 {
 	LWLockAcquire(fw->lock, LW_SHARED);
 	for (int i = 0; i < count; i++)
-		known[i] = hash_search(fw_objects, &keys[i], HASH_FIND, NULL) != NULL;
+	{
+		ObjectEntry *entry = hash_search(fw_objects, &keys[i], HASH_FIND,
+										 NULL);
+
+		known[i] = entry != NULL;
+		sealed[i] = entry != NULL && entry->sealed;
+	}
 	LWLockRelease(fw->lock);
 }
 
@@ -908,6 +917,7 @@ fw_store_load_objects(const FwObject *objects, uint64 count)
 		if (!entry->approved && !entry->saved)
 			fw->unsaved_objects--;
 		entry->approved = true;
+		entry->sealed = objects[i].sealed;
 	}
 	LWLockRelease(fw->lock);
 
@@ -936,6 +946,30 @@ new_column(const FwColumnKey *key)
 	entry->approved = entry->saved = entry->seen = false;
 	fw->columns++;
 	return entry;
+}
+
+/* Are all these columns of a table action known? */
+bool
+fw_store_columns_known(const FwObjectKey *object, const List *columns)
+{
+	ListCell   *lc;
+	bool		known = true;
+
+	LWLockAcquire(fw->lock, LW_SHARED);
+	foreach(lc, columns)
+	{
+		FwColumnKey key;
+
+		column_key(&key, object, lfirst(lc));
+		if (!hash_search(fw_columns, &key, HASH_FIND, NULL))
+		{
+			known = false;
+			break;
+		}
+	}
+	LWLockRelease(fw->lock);
+
+	return known;
 }
 
 /* Queue a column for saving.  Returns false if there is no room. */

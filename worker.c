@@ -144,6 +144,7 @@ nap(void)
 	{
 		ConfigReloadPending = false;
 		ProcessConfigFile(PGC_SIGHUP);
+		reload_objects = true;	/* sql_firewall.seal_after_days */
 	}
 }
 
@@ -248,9 +249,15 @@ load_objects(void)
 	FwObject   *objects;
 	uint64		count;
 	uint64		usable = 0;
+	Oid			types[1] = {INT4OID};
+	Datum		values[1] = {Int32GetDatum(fw_seal_after_days)};
 
-	if (SPI_execute("SELECT dbname, rolename, action, name FROM sql_firewall.objects",
-					false, 0) != SPI_OK_SELECT)
+	/* sealed: no new column for that many days */
+	if (SPI_execute_with_args("SELECT dbname, rolename, action, name, "
+							  "columns <> '{}' AND columns_changed <= "
+							  "(now() AT TIME ZONE 'UTC')::date - $1 "
+							  "FROM sql_firewall.objects",
+							  1, types, values, NULL, false, 0) != SPI_OK_SELECT)
 		elog(ERROR, "sql_firewall could not read the known objects");
 	count = SPI_processed;
 	objects = MemoryContextAllocHuge(CurrentMemoryContext,
@@ -271,6 +278,7 @@ load_objects(void)
 			if (strcmp(action, fw_action_name(a)) == 0)
 			{
 				fw_object_key(&objects[usable].key, &owner, a, utf8);
+				objects[usable].sealed = DatumGetBool(column(i, 5));
 				usable++;
 			}
 	}
@@ -337,6 +345,7 @@ void
 fw_loader_main(Datum arg)
 {
 	bool		complained = false;
+	TimestampTz sealed_at = 0;
 
 	start_worker();
 	CacheRegisterRelcacheCallback(invalidated, (Datum) 0);
@@ -345,6 +354,14 @@ fw_loader_main(Datum arg)
 	{
 		MemoryContext old = CurrentMemoryContext;
 		bool		there;
+
+		/* a table action seals with time, not only with a change */
+		if (TimestampDifferenceExceeds(sealed_at, GetCurrentTimestamp(),
+									   10 * 60 * 1000))
+		{
+			sealed_at = GetCurrentTimestamp();
+			reload_objects = true;
+		}
 
 		begin();
 		there = table_exists();

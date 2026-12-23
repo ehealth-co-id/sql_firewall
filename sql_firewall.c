@@ -49,6 +49,7 @@ int			fw_mode = FW_MODE_DISABLED;
 bool		fw_emergency_off = false;
 int			fw_max_rules = 5000;
 int			fw_query_size = 1024;
+int			fw_seal_after_days = 14;
 char	   *fw_sensitive_functions = NULL;
 char	   *fw_database = NULL;
 char	   *fw_rule_set = NULL;
@@ -413,6 +414,7 @@ unknown_checks(const FwKey *key, const Statement *statement)
 		int			count = list_length(statement->uses);
 		FwObjectKey *keys = palloc(count * sizeof(FwObjectKey));
 		bool	   *known = palloc(count * sizeof(bool));
+		bool	   *sealed = palloc(count * sizeof(bool));
 		int			i = 0;
 
 		foreach(lc, statement->uses)
@@ -421,11 +423,20 @@ unknown_checks(const FwKey *key, const Statement *statement)
 
 			fw_object_key(&keys[i++], key, use->action, use->name);
 		}
-		fw_store_objects_known(keys, count, known);
-		for (i = 0; i < count; i++)
+		fw_store_objects_known(keys, count, known, sealed);
+		i = 0;
+		foreach(lc, statement->uses)
+		{
+			const FwUse *use = lfirst(lc);
+
 			if (!known[i])
-				checks |= keys[i].action == FW_USE_FUNCTION ?
+				checks |= use->action == FW_USE_FUNCTION ?
 					FW_RISK_UNKNOWN_FUNCTION : FW_RISK_UNKNOWN_TABLE;
+			else if (sealed[i] &&
+					 !fw_store_columns_known(&keys[i], use->columns))
+				checks |= FW_RISK_UNKNOWN_COLUMN;
+			i++;
+		}
 	}
 	if (statement->utility && needs_knowing(statement->utility))
 		checks |= FW_RISK_UNKNOWN_UTILITY;
@@ -603,6 +614,7 @@ learn_objects(const Record *record)
 		FwObjectKey key;
 		ListCell   *column;
 		bool		known;
+		bool		sealed;
 
 		fw_object_key(&key, &record->key, use->action, use->name);
 		if (learning)
@@ -618,8 +630,9 @@ learn_objects(const Record *record)
 		}
 		else
 		{
-			fw_store_objects_known(&key, 1, &known);
-			if (!known)
+			/* a sealed table action takes no more columns from traffic */
+			fw_store_objects_known(&key, 1, &known, &sealed);
+			if (!known || sealed)
 				continue;
 		}
 		foreach(column, use->columns)
@@ -1011,6 +1024,12 @@ _PG_init(void)
 							   PGC_SIGHUP, GUC_LIST_INPUT,
 							   check_sensitive_functions,
 							   assign_sensitive_functions, NULL);
+
+	DefineCustomIntVariable("sql_firewall.seal_after_days",
+							"Days without a new column until another one counts as unknown.",
+							NULL, &fw_seal_after_days,
+							14, 0, 3650,
+							PGC_SIGHUP, 0, NULL, NULL, NULL);
 
 	DefineCustomStringVariable("sql_firewall.guard_checks",
 							   "Checks that block a statement without a rule in guard mode.",

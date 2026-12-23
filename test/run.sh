@@ -930,7 +930,28 @@ equals 'guard: the cascade happened' "$(off -c 'SELECT count(*) FROM gchild')" 0
 equals 'guard: traffic adds no table' "$(off -c "SELECT count(*) FROM sql_firewall.objects WHERE name IN ('public.unseen', 'public.gfun')")" 0
 equals 'guard: what ran is observed, what did not is pending' \
 	"$(row status 'SELECT id FROM gt') $(row status 'SELECT id FROM unseen')" 'observed pending'
+# A table action with no new column for a while is sealed.
 mode disabled
+sql -c 'CREATE TABLE sealme (a int, b int)' -c 'GRANT ALL ON sealme TO app' >/dev/null
+mode learning
+sql -U app -c 'SELECT a FROM sealme' >/dev/null
+settle
+sql -c 'ALTER SYSTEM SET sql_firewall.seal_after_days = 0' -c 'SELECT pg_reload_conf()' >/dev/null
+sleep 3
+mode permissive
+sql -U app -c 'SELECT b FROM sealme' >/dev/null
+equals 'sealed: a new column is reported' "$(row checks 'SELECT b FROM sealme')" '{unknown_column}'
+equals 'sealed: and not learned from traffic' \
+	"$(off -c "SELECT columns FROM sql_firewall.objects WHERE name = 'public.sealme'")" '{a}'
+mode guard
+allowed 'sealed: does not block by default' -U app -c 'SELECT a, b FROM sealme'
+mode disabled
+sql -c "ALTER ROLE app SET sql_firewall.guard_checks = 'unknown_column'" >/dev/null
+mode guard
+allowed 'sealed: known columns run' -U app -c 'SELECT a, a FROM sealme'
+blocked 'sealed: blocks when chosen' -U app -c 'SELECT b, b FROM sealme'
+mode disabled
+sql -c 'ALTER ROLE app RESET sql_firewall.guard_checks' -c 'ALTER SYSTEM RESET sql_firewall.seal_after_days' -c 'SELECT pg_reload_conf()' >/dev/null
 equals 'recent: the block, its reason and check' \
 	"$(sql -c "SELECT DISTINCT blocked, reason, checks, rolename FROM sql_firewall.sql_firewall_recent WHERE query = 'SELECT gfun()'")" \
 	't|blocked by guard|unknown_function|app'
@@ -946,7 +967,7 @@ equals 'review: one decision for a group' \
 equals 'candidates: none yet' "$(sql -c 'SELECT count(*) FROM sql_firewall.candidates')" 0
 sql -c "UPDATE sql_firewall.statements SET days = 3 WHERE status = 'observed'" >/dev/null
 equals 'candidates: seen on three days, nothing fired' \
-	"$(sql -c "SELECT query FROM sql_firewall.candidates WHERE rolename = 'app' ORDER BY 1")" 'SELECT id FROM gt'
+	"$(sql -c "SELECT query FROM sql_firewall.candidates WHERE rolename = 'app' AND query LIKE '%FROM gt%' ORDER BY 1")" 'SELECT id FROM gt'
 sql -c "ALTER ROLE app SET sql_firewall.guard_checks = 'no_where'" >/dev/null
 mode guard
 allowed 'guard_checks: unknown table no longer blocks' -U app -c 'SELECT id, id FROM unseen'

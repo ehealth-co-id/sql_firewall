@@ -42,6 +42,7 @@ static const struct
 	{FW_RISK_UNKNOWN_TABLE, "unknown_table"},
 	{FW_RISK_UNKNOWN_FUNCTION, "unknown_function"},
 	{FW_RISK_UNKNOWN_UTILITY, "unknown_utility"},
+	{FW_RISK_UNKNOWN_COLUMN, "unknown_column"},
 };
 
 static const struct
