@@ -16,6 +16,7 @@
 #include "lib/stringinfo.h"
 #include "nodes/parsenodes.h"
 #include "nodes/plannodes.h"
+#include "datatype/timestamp.h"
 #include "port/atomics.h"
 #include "storage/lwlock.h"
 
@@ -221,6 +222,36 @@ typedef struct FwColumn
 	FwColumnKey key;
 } FwColumn;
 
+/* The last statements that were blocked or reported, for a person to see why. */
+#define FW_MAX_RECENT	100
+#define FW_RECENT_LEN	256		/* bytes kept of each one's text */
+
+typedef struct FwRecent
+{
+	TimestampTz at;
+	NameData	dbname;
+	NameData	rolename;
+	FwKind		kind;
+	bool		blocked;
+	uint32		checks;
+	char		reason[64];
+	uint8		digest[FW_DIGEST_LEN];
+	int			encoding;		/* encoding of query[] */
+	char		query[FW_RECENT_LEN];
+} FwRecent;
+
+/* What shared memory holds, for the status view */
+typedef struct FwStats
+{
+	TimestampTz synced;			/* 0 never */
+	int			approved;
+	int			refused;
+	int			unsaved;
+	int			noted;			/* observed and pending */
+	int			objects;
+	int			columns;
+} FwStats;
+
 /* GUC variables */
 extern bool fw_log_decisions;
 extern int	fw_mode;
@@ -266,6 +297,9 @@ extern int	fw_store_unsaved(FwRule *rules, int limit);
 extern void fw_store_saved(const FwRule *rules, int count);
 extern uint32 fw_store_load(const FwRule *rules, uint64 count);
 extern void fw_store_synced(void);
+extern void fw_store_note_recent(const FwRecent *recent);
+extern int	fw_store_recent(FwRecent *recent);
+extern void fw_store_stats(FwStats *stats);
 extern void fw_object_key(FwObjectKey *key, const FwKey *owner,
 						  FwAction action, const char *name);
 extern bool fw_store_learn_object(const FwObjectKey *key);
@@ -297,6 +331,7 @@ extern Datum fw_split_base(const FwSplit *split);
 extern Datum fw_split_filters(const FwSplit *split);
 
 /* sql_firewall.c */
+extern char *fw_blocking_checks(void);
 extern void fw_violation(const char *message, const char *detail_log);
 
 /* deny.c */

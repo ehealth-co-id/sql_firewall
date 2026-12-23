@@ -20,6 +20,8 @@
 #include "miscadmin.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
+#include "utils/guc.h"
+#include "utils/timestamp.h"
 #include "utils/lsyscache.h"
 #include "utils/tuplestore.h"
 #if PG_VERSION_NUM >= 160000
@@ -39,6 +41,8 @@ PG_FUNCTION_INFO_V1(sql_firewall_stat_warning_count);
 PG_FUNCTION_INFO_V1(sql_firewall_stat_error_count);
 PG_FUNCTION_INFO_V1(sql_firewall_stat_reset);
 PG_FUNCTION_INFO_V1(sql_firewall_check_counts);
+PG_FUNCTION_INFO_V1(sql_firewall_recent);
+PG_FUNCTION_INFO_V1(sql_firewall_status);
 
 typedef struct RulesState
 {
@@ -128,6 +132,90 @@ sql_firewall_check_counts(PG_FUNCTION_ARGS)
 	InitMaterializedSRF(fcinfo, 0);
 	fw_store_foreach_count(put_count, fcinfo->resultinfo);
 	return (Datum) 0;
+}
+
+Datum
+sql_firewall_recent(PG_FUNCTION_ARGS)
+{
+	ReturnSetInfo *rsinfo;
+	FwRecent   *recent;
+	int			count;
+
+	fw_require_loaded();
+	InitMaterializedSRF(fcinfo, 0);
+	rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+	recent = palloc(FW_MAX_RECENT * sizeof(FwRecent));
+	count = fw_store_recent(recent);
+
+	for (int i = 0; i < count; i++)
+	{
+		const FwRecent *r = &recent[i];
+		bytea	   *digest = palloc(VARHDRSZ + FW_DIGEST_LEN);
+		char	   *checks = fw_risk_list(r->checks);
+		Datum		values[9] = {0};
+		bool		nulls[9] = {false};
+
+		SET_VARSIZE(digest, VARHDRSZ + FW_DIGEST_LEN);
+		memcpy(VARDATA(digest), r->digest, FW_DIGEST_LEN);
+		values[0] = TimestampTzGetDatum(r->at);
+		values[1] = NameGetDatum(&r->dbname);
+		values[2] = NameGetDatum(&r->rolename);
+		values[3] = CStringGetTextDatum(r->kind == FW_KIND_UTILITY ?
+										"utility" : "query");
+		values[4] = BoolGetDatum(r->blocked);
+		values[5] = CStringGetTextDatum(r->reason);
+		if (checks)
+			values[6] = CStringGetTextDatum(checks);
+		else
+			nulls[6] = true;
+		values[7] = CStringGetTextDatum(pg_any_to_server(r->query,
+														 strlen(r->query),
+														 r->encoding));
+		values[8] = PointerGetDatum(digest);
+		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values,
+							 nulls);
+	}
+	return (Datum) 0;
+}
+
+/* One row: is anything protected, and by what? */
+Datum
+sql_firewall_status(PG_FUNCTION_ARGS)
+{
+	TupleDesc	desc;
+	FwStats		stats;
+	char	   *checks;
+	Datum		values[11] = {0};
+	bool		nulls[11] = {false};
+
+	fw_require_loaded();
+	if (get_call_result_type(fcinfo, NULL, &desc) != TYPEFUNC_COMPOSITE)
+		elog(ERROR, "return type must be a row type");
+	fw_store_stats(&stats);
+	checks = fw_blocking_checks();
+
+	values[0] = BoolGetDatum(fw_emergency_off);
+	values[1] = CStringGetTextDatum(GetConfigOption("sql_firewall.firewall",
+													false, false));
+	if (checks)
+		values[2] = CStringGetTextDatum(checks);
+	else
+		nulls[2] = true;
+	values[3] = BoolGetDatum(stats.synced != 0 &&
+							 !TimestampDifferenceExceeds(stats.synced,
+														 GetCurrentTimestamp(),
+														 FW_MAX_STALE));
+	if (stats.synced)
+		values[4] = TimestampTzGetDatum(stats.synced);
+	else
+		nulls[4] = true;
+	values[5] = Int32GetDatum(stats.approved);
+	values[6] = Int32GetDatum(stats.refused);
+	values[7] = Int32GetDatum(stats.unsaved);
+	values[8] = Int32GetDatum(stats.noted);
+	values[9] = Int32GetDatum(stats.objects);
+	values[10] = Int32GetDatum(stats.columns);
+	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(desc, values, nulls)));
 }
 
 Datum

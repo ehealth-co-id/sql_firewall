@@ -41,6 +41,8 @@ typedef struct FwShared
 	pg_atomic_uint64 full_warned;	/* last warning that the rules are full */
 	pg_atomic_uint64 warnings;
 	pg_atomic_uint64 errors;
+	uint64		recorded;		/* entries ever put in recent[] */
+	FwRecent	recent[FW_MAX_RECENT];
 } FwShared;
 
 static FwShared *fw = NULL;
@@ -1162,6 +1164,45 @@ fw_store_count_checks(const char *dbname, const char *rolename, uint32 checks)
 			count_key(&key, dbname, rolename, i == 0 ? 0 : 1 << (i - 1));
 			add_count(&key);
 		}
+	LWLockRelease(fw->lock);
+}
+
+/* ---------------- for the views ---------------- */
+
+void
+fw_store_note_recent(const FwRecent *recent)
+{
+	LWLockAcquire(fw->lock, LW_EXCLUSIVE);
+	fw->recent[fw->recorded++ % FW_MAX_RECENT] = *recent;
+	LWLockRelease(fw->lock);
+}
+
+/* Copy them, newest first, to recent[FW_MAX_RECENT]; returns how many. */
+int
+fw_store_recent(FwRecent *recent)
+{
+	int			n;
+
+	LWLockAcquire(fw->lock, LW_SHARED);
+	n = (int) Min(fw->recorded, FW_MAX_RECENT);
+	for (int i = 0; i < n; i++)
+		recent[i] = fw->recent[(fw->recorded - 1 - i) % FW_MAX_RECENT];
+	LWLockRelease(fw->lock);
+
+	return n;
+}
+
+void
+fw_store_stats(FwStats *stats)
+{
+	stats->synced = (TimestampTz) pg_atomic_read_u64(&fw->synced);
+	LWLockAcquire(fw->lock, LW_SHARED);
+	stats->approved = fw->count[FW_APPROVED];
+	stats->refused = fw->count[FW_REFUSED];
+	stats->unsaved = fw->unsaved;
+	stats->noted = fw->seen;
+	stats->objects = fw->objects;
+	stats->columns = fw->columns;
 	LWLockRelease(fw->lock);
 }
 

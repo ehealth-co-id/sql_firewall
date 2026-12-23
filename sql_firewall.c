@@ -35,6 +35,7 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/plancache.h"
+#include "utils/timestamp.h"
 #include "utils/varlena.h"
 
 #include "sql_firewall.h"
@@ -171,6 +172,33 @@ fw_violation(const char *message, const char *detail_log)
 			 errdetail_log("%s", detail_log)));
 }
 
+/* For the view of recent blocks. */
+static void
+note_recent(const char *reason, FwKind kind, const FwKey *key,
+			const char *text, uint32 checks, bool blocked)
+{
+	FwRecent	recent;
+	char	   *query = fw_normalize(text);
+	int			len = pg_encoding_mbcliplen(GetDatabaseEncoding(), query,
+											strlen(query), FW_RECENT_LEN - 1);
+
+	memset(&recent, 0, sizeof(recent));
+	recent.at = GetCurrentTimestamp();
+	strlcpy(NameStr(recent.dbname), get_database_name(MyDatabaseId),
+			NAMEDATALEN);
+	strlcpy(NameStr(recent.rolename),
+			GetUserNameFromId(GetUserId(), false), NAMEDATALEN);
+	recent.kind = kind;
+	recent.blocked = blocked;
+	recent.checks = checks;
+	strlcpy(recent.reason, reason, sizeof(recent.reason));
+	if (key)
+		memcpy(recent.digest, key->digest, FW_DIGEST_LEN);
+	recent.encoding = GetDatabaseEncoding();
+	memcpy(recent.query, query, len);
+	fw_store_note_recent(&recent);
+}
+
 /*
  * A statement that has no rule.  With block, warn or fail, depending on the
  * mode: the client learns nothing but that.  Without, only note it.  The server
@@ -207,6 +235,8 @@ reject(const char *reason, FwKind kind, const FwKey *key, const char *text,
 					  MyDatabaseId, set,
 					  kind == FW_KIND_UTILITY ? "utility" : "optimizable",
 					  rule, fw_normalize(text));
+	note_recent(reason, kind, key, text, risks,
+				block && fw_mode != FW_MODE_PERMISSIVE);
 	if (block)
 		fw_violation("Prohibited SQL statement", detail);
 	else
@@ -894,6 +924,13 @@ check_sensitive_functions(char **newval, void **extra, GucSource source)
 	if (!ok)
 		GUC_check_errdetail("Expected a comma-separated list of function names.");
 	return ok;
+}
+
+/* The names of the checks that block in guard mode, in this session. */
+char *
+fw_blocking_checks(void)
+{
+	return fw_risk_list(guard_mask());
 }
 
 /* A mistyped name must not stop the server, but must not go unnoticed. */

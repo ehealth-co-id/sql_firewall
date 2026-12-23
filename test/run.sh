@@ -931,6 +931,22 @@ equals 'guard: traffic adds no table' "$(off -c "SELECT count(*) FROM sql_firewa
 equals 'guard: what ran is observed, what did not is pending' \
 	"$(row status 'SELECT id FROM gt') $(row status 'SELECT id FROM unseen')" 'observed pending'
 mode disabled
+equals 'recent: the block, its reason and check' \
+	"$(sql -c "SELECT DISTINCT blocked, reason, checks, rolename FROM sql_firewall.sql_firewall_recent WHERE query = 'SELECT gfun()'")" \
+	't|blocked by guard|unknown_function|app'
+equals 'status: rules loaded and counted' \
+	"$(sql -c 'SELECT rules_loaded, emergency_off, approved >= 3, known_objects >= 2 FROM sql_firewall.sql_firewall_status')" 't|f|t|t'
+equals 'status: guard without a blocking check says so' \
+	"$(PGOPTIONS='-c sql_firewall.firewall=guard -c sql_firewall.guard_checks=' sql -c 'SELECT blocking_checks IS NULL, warning LIKE $$guard has no%$$ FROM sql_firewall.sql_firewall_status')" 't|t'
+equals 'review: pending statements, grouped, with what is new' \
+	"$(sql -c "SELECT statements, new_objects FROM sql_firewall.review WHERE rolename = 'app' AND status = 'pending' AND uses = '{\"select public.unseen\"}'")" \
+	'1|{"select public.unseen"}'
+equals 'review: one decision for a group' \
+	"$(sql -c "SELECT sql_firewall_approve_all(dbname, rolename, digests) FROM sql_firewall.review WHERE rolename = 'app' AND uses = '{\"select public.unseen\"}'")" 1
+equals 'candidates: none yet' "$(sql -c 'SELECT count(*) FROM sql_firewall.candidates')" 0
+sql -c "UPDATE sql_firewall.statements SET days = 3 WHERE status = 'observed'" >/dev/null
+equals 'candidates: seen on three days, nothing fired' \
+	"$(sql -c "SELECT query FROM sql_firewall.candidates WHERE rolename = 'app' ORDER BY 1")" 'SELECT id FROM gt'
 sql -c "ALTER ROLE app SET sql_firewall.guard_checks = 'no_where'" >/dev/null
 mode guard
 allowed 'guard_checks: unknown table no longer blocks' -U app -c 'SELECT id, id FROM unseen'
