@@ -601,6 +601,56 @@ pg_ctl reload -s
 sleep 1
 sql -c 'CREATE EXTENSION sql_firewall' >/dev/null
 
+# Risk flags are logged; they don't decide anything.
+mode disabled
+sql <<'SQL' >/dev/null || exit 1
+SELECT sql_firewall_reset();
+CREATE TABLE risky (id int, v text);
+CREATE TABLE guarded (id int, owner name);
+ALTER TABLE guarded ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON guarded USING (owner = current_user OR 1 = 0);
+CREATE VIEW both_tables AS SELECT v FROM risky UNION SELECT v FROM public_data;
+CREATE VIEW always AS SELECT v FROM risky WHERE id = 1 OR 1 = 1;
+CREATE VIEW over_views AS SELECT v FROM both_tables;
+GRANT ALL ON risky, guarded, both_tables, always, over_views TO app;
+SQL
+# flagged FLAGS STATEMENT [ROLE]
+flagged() {
+	lines=$(wc -l </tmp/server.log)
+	out=$(PGOPTIONS='-c sql_firewall.firewall=learning -c sql_firewall.log_decisions=on' sql -c "$2") ||
+		not_ok "risk, run: $2" "$out"
+	equals "risk: $2" "$(tail -n +$((lines + 1)) /tmp/server.log | sed -n 's/.*DETAIL:  Risks: //p' | sort -u)" "$1"
+}
+flagged no_where 'DELETE FROM risky'
+flagged no_where 'UPDATE risky SET v = v WHERE true'
+flagged no_where 'DELETE FROM risky USING public_data p WHERE p.id = 1'
+flagged no_where 'WITH d AS (DELETE FROM risky RETURNING id) SELECT * FROM d'
+flagged '' 'DELETE FROM risky WHERE id = 1'
+flagged '' 'DELETE FROM risky WHERE EXISTS (SELECT 1 FROM public_data p WHERE p.id = risky.id)'
+flagged constant_condition 'SELECT v FROM risky WHERE id = 1 OR 1 = 1'
+flagged constant_condition 'SELECT v FROM risky WHERE id = id'
+flagged '' 'SELECT v FROM risky WHERE id = 1 OR v = current_user'
+flagged union 'SELECT v FROM risky UNION SELECT v FROM public_data'
+flagged union 'SELECT * FROM (SELECT v FROM risky UNION SELECT v FROM public_data) s'
+flagged '' 'WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r'
+flagged '' 'SELECT v FROM both_tables'
+flagged '' 'SELECT v FROM always'
+flagged '' 'SELECT v FROM over_views'
+flagged union 'SELECT v FROM always UNION SELECT v FROM over_views'
+flagged '' 'SELECT id FROM guarded'
+flagged sensitive_function "SELECT current_setting('work_mem')"
+flagged no_where 'EXPLAIN DELETE FROM risky'
+# A generic plan carries the flags of the statement it was made from.
+lines=$(wc -l </tmp/server.log)
+PGOPTIONS='-c sql_firewall.firewall=learning -c sql_firewall.log_decisions=on -c plan_cache_mode=force_generic_plan' \
+	sql -c 'PREPARE g(int) AS SELECT id FROM risky WHERE id = $1 OR 1 = 1' -c 'EXECUTE g(1)' -c 'EXECUTE g(2)' >/dev/null
+equals 'risk: cached plan' "$(tail -n +$((lines + 1)) /tmp/server.log | grep -c 'DETAIL:  Risks: constant_condition' | grep -c '^[2-9]')" 1
+mode enforcing
+lines=$(wc -l </tmp/server.log)
+blocked 'risk: rejected' -c 'UPDATE risky SET id = 0'
+equals 'risk: rejection logs it' "$(tail -n +$((lines + 1)) /tmp/server.log | grep -c 'Risks: no_where')" 1
+mode disabled
+
 pg_ctl stop -s -m fast
 
 # Without preload the functions must report an error, not crash.

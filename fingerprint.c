@@ -89,6 +89,7 @@ typedef struct Walker
 	List	   *sensitive_names;
 	bool		pin_all;		/* encode every literal with its value */
 	bool		sensitive;		/* a sensitive call was seen */
+	uint32		risks;			/* of the query in a utility statement */
 	bool		unsupported;
 } Walker;
 
@@ -1835,7 +1836,7 @@ scratch_end(MemoryContext scratch, MemoryContext old)
  * understand.  The caller decides what that means.
  */
 bool
-fw_fingerprint_query(const Query *query, uint8 *digest)
+fw_fingerprint_query(const Query *query, uint8 *digest, uint32 *risks)
 {
 	Walker		c = {0};
 	MemoryContext old;
@@ -1853,8 +1854,14 @@ fw_fingerprint_query(const Query *query, uint8 *digest)
 		put_node(&c, query);
 	}
 
+	*risks = 0;
 	if (!c.unsupported)
+	{
 		digest_of(c.out->data, c.out->len, digest);
+		*risks = fw_assess_query(query);
+		if (c.sensitive)
+			*risks |= FW_RISK_SENSITIVE_FUNCTION;
+	}
 	scratch_end(scratch, old);
 	return !c.unsupported;
 }
@@ -1903,7 +1910,7 @@ put_inner_query(Walker *c, const Node *inner, bool *unsupported)
 	if (!inner || !IsA(inner, Query) ||
 		((const Query *) inner)->commandType == CMD_UTILITY)
 		return false;
-	if (!fw_fingerprint_query((const Query *) inner, digest))
+	if (!fw_fingerprint_query((const Query *) inner, digest, &c->risks))
 		*unsupported = true;
 	else
 		appendBinaryStringInfo(c->out, (const char *) digest, FW_DIGEST_LEN);
@@ -1984,7 +1991,8 @@ put_into(Walker *c, const CreateTableAsStmt *stmt)
  * Needs no catalog access unless the statement holds a query.
  */
 bool
-fw_fingerprint_utility(const Node *stmt, const char *statement, uint8 *digest)
+fw_fingerprint_utility(const Node *stmt, const char *statement, uint8 *digest,
+					   uint32 *risks)
 {
 	Walker		c = {0};
 	bool		unsupported = false;
@@ -2039,6 +2047,7 @@ fw_fingerprint_utility(const Node *stmt, const char *statement, uint8 *digest)
 			fw_put_tokens(c.out, statement);
 		fw_sha256(c.out->data, c.out->len, digest);
 	}
+	*risks = c.risks;			/* of the query inside, if there is one */
 	scratch_end(scratch, old);
 	return !unsupported;
 }

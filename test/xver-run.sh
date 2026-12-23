@@ -12,5 +12,5 @@ CONF
 pg_ctl start -s -w -l /tmp/log
 PGOPTIONS='-c sql_firewall.firewall=learning' \
 	psql -X -q -d postgres -v ON_ERROR_STOP=1 -f /src/test/xver.sql >/dev/null
-sed -n 's/.*sql_firewall decision: [^,]*, query, digest \([0-9a-f-]*\): \(.*\)/\1\t\2/p' /tmp/log
+sed -n 's/.*sql_firewall decision: [^,]*, query, digest \([0-9a-f-]*\)[^:]*: \(.*\)/\1\t\2/p' /tmp/log
 pg_ctl stop -s -m immediate

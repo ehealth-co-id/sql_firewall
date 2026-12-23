@@ -155,7 +155,8 @@ fw_violation(const char *message, const char *detail_log)
  * client learns nothing but that; the server log says the rest.
  */
 static void
-reject(const char *reason, FwKind kind, const FwKey *key, const char *text)
+reject(const char *reason, FwKind kind, const FwKey *key, const char *text,
+	   uint32 risks)
 {
 	char	   *rule = "";
 	char	   *set = fw_rule_set[0] ?
@@ -173,6 +174,9 @@ reject(const char *reason, FwKind kind, const FwKey *key, const char *text)
 						fw_database);
 	}
 
+	if (fw_risk_list(risks))
+		rule = psprintf("%s. Risks: %s", rule, fw_risk_list(risks));
+
 	fw_violation("Prohibited SQL statement",
 				 psprintf("%s: role \"%s\" (%u), database \"%s\" (%u)%s, %s statement%s. Statement: %s",
 						  reason, GetUserNameFromId(GetUserId(), false),
@@ -188,7 +192,7 @@ reject(const char *reason, FwKind kind, const FwKey *key, const char *text)
  */
 static void
 log_decision(const char *decision, FwKind kind, const uint8 *digest,
-			 const Statement *statement)
+			 uint32 risks, const Statement *statement)
 {
 	char		hex[FW_DIGEST_LEN * 2 + 1] = "-";
 	char	   *text;
@@ -209,6 +213,8 @@ log_decision(const char *decision, FwKind kind, const uint8 *digest,
 					kind == FW_KIND_UTILITY ? "utility" : "query",
 					fw_rule_set[0] ? ", rule set " : "", fw_rule_set,
 					hex, text),
+			 fw_risk_list(risks) ?
+			 errdetail("Risks: %s", fw_risk_list(risks)) : 0,
 			 errhidestmt(true),
 			 errhidecontext(true)));
 }
@@ -219,8 +225,8 @@ log_decision(const char *decision, FwKind kind, const uint8 *digest,
  * mode *record says what to remember after PostgreSQL has accepted it.
  */
 static void
-check_statement(FwKind kind, const uint8 *digest, const Statement *statement,
-				Record *record)
+check_statement(FwKind kind, const uint8 *digest, uint32 risks,
+				const Statement *statement, Record *record)
 {
 	MemoryContext old;
 	char	   *text;
@@ -230,7 +236,7 @@ check_statement(FwKind kind, const uint8 *digest, const Statement *statement,
 
 	if (digest == NULL)
 	{
-		log_decision("no fingerprint", kind, NULL, statement);
+		log_decision("no fingerprint", kind, NULL, 0, statement);
 		text = statement_text(statement);
 		if (fw_mode == FW_MODE_LEARNING)
 			ereport(WARNING,
@@ -241,7 +247,7 @@ check_statement(FwKind kind, const uint8 *digest, const Statement *statement,
 								   get_database_name(MyDatabaseId),
 								   fw_normalize(text))));
 		else
-			reject("statement has no fingerprint", kind, NULL, text);
+			reject("statement has no fingerprint", kind, NULL, text, 0);
 		return;
 	}
 
@@ -249,11 +255,11 @@ check_statement(FwKind kind, const uint8 *digest, const Statement *statement,
 	check = fw_store_check(&record->key);
 	if (check == FW_ALLOWED)
 	{
-		log_decision("allowed", kind, digest, statement);
+		log_decision("allowed", kind, digest, risks, statement);
 		return;
 	}
 	log_decision(check == FW_NOT_LOADED ? "rules not loaded" : "no rule", kind,
-				 digest, statement);
+				 digest, risks, statement);
 
 	text = statement_text(statement);
 
@@ -271,7 +277,7 @@ check_statement(FwKind kind, const uint8 *digest, const Statement *statement,
 		fw_store_add_pending(&record->key, fw_normalize(text),
 							 GetDatabaseEncoding());
 	if (fw_mode != FW_MODE_LEARNING)
-		reject("no matching rule", kind, &record->key, text);
+		reject("no matching rule", kind, &record->key, text, risks);
 
 	/* this has to outlive the statement's own transaction, for VACUUM */
 	old = MemoryContextSwitchTo(PortalContext ? PortalContext :
@@ -321,11 +327,12 @@ fw_planner(Query *parse, const char *query_string, int cursorOptions,
 {
 	uint8		digest[FW_DIGEST_LEN];
 	bool		fingerprinted = false;
+	uint32		risks = 0;
 	PlannedStmt *result;
 
 	/* before planning, which scribbles on the query */
 	if (is_active())
-		fingerprinted = fw_fingerprint_query(parse, digest);
+		fingerprinted = fw_fingerprint_query(parse, digest, &risks);
 
 #if PG_VERSION_NUM >= 190000
 	if (prev_planner)
@@ -343,7 +350,7 @@ fw_planner(Query *parse, const char *query_string, int cursorOptions,
 #endif
 
 	if (fingerprinted)
-		fw_plan_attach(result, digest);
+		fw_plan_attach(result, digest, risks);
 	return result;
 }
 
@@ -355,9 +362,11 @@ check_query(QueryDesc *queryDesc, Record *record)
 	Statement	statement = {queryDesc->sourceText, pstmt->stmt_location,
 	pstmt->stmt_len};
 
-	check_statement(FW_KIND_QUERY,
-					fw_plan_fetch(pstmt, digest) ? digest : NULL,
-					&statement, record);
+	uint32		risks;
+	bool		known = fw_plan_fetch(pstmt, digest, &risks);
+
+	check_statement(FW_KIND_QUERY, known ? digest : NULL, risks, &statement,
+					record);
 }
 
 static void
@@ -424,12 +433,13 @@ fw_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 		Statement	statement = {queryString, pstmt->stmt_location,
 		pstmt->stmt_len};
 		uint8		digest[FW_DIGEST_LEN];
+		uint32		risks;
 		bool		known = fw_fingerprint_utility(parsetree,
 												   statement_text(&statement),
-												   digest);
+												   digest, &risks);
 
-		check_statement(FW_KIND_UTILITY, known ? digest : NULL, &statement,
-						&record);
+		check_statement(FW_KIND_UTILITY, known ? digest : NULL, risks,
+						&statement, &record);
 	}
 
 	if (prev_ProcessUtility)

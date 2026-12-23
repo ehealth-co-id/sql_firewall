@@ -24,9 +24,10 @@
 #include "sql_firewall.h"
 
 #define FW_CARRIER_ID	(-0x4657)
+#define FW_RISK_CARRIER_ID	(-0x4658)
 
 void
-fw_plan_attach(PlannedStmt *pstmt, const uint8 *digest)
+fw_plan_attach(PlannedStmt *pstmt, const uint8 *digest, uint32 risks)
 {
 #if PG_VERSION_NUM >= 190000
 	char	   *hex = palloc(FW_DIGEST_LEN * 2 + 1);
@@ -36,7 +37,16 @@ fw_plan_attach(PlannedStmt *pstmt, const uint8 *digest)
 	pstmt->extension_state = lappend(pstmt->extension_state,
 									 makeDefElem("sql_firewall",
 												 (Node *) makeString(hex), -1));
+	pstmt->extension_state = lappend(pstmt->extension_state,
+									 makeDefElem("sql_firewall_risks",
+												 (Node *) makeInteger(risks), -1));
 #else
+	PlanInvalItem *flags = makeNode(PlanInvalItem);
+
+	flags->cacheId = FW_RISK_CARRIER_ID;
+	flags->hashValue = risks;
+	pstmt->invalItems = lappend(pstmt->invalItems, flags);
+
 	for (int i = 0; i < FW_DIGEST_LEN; i += 4)
 	{
 		PlanInvalItem *item = makeNode(PlanInvalItem);
@@ -48,13 +58,25 @@ fw_plan_attach(PlannedStmt *pstmt, const uint8 *digest)
 #endif
 }
 
-/* Returns false if the plan carries no digest. */
+/*
+ * Returns false if the plan carries no digest.  *risks is zero if it carries
+ * no flags.
+ */
 bool
-fw_plan_fetch(const PlannedStmt *pstmt, uint8 *digest)
+fw_plan_fetch(const PlannedStmt *pstmt, uint8 *digest, uint32 *risks)
 {
 	ListCell   *lc;
 
+	*risks = 0;
+
 #if PG_VERSION_NUM >= 190000
+	foreach(lc, pstmt->extension_state)
+	{
+		DefElem    *item = lfirst_node(DefElem, lc);
+
+		if (strcmp(item->defname, "sql_firewall_risks") == 0)
+			*risks = intVal(item->arg);
+	}
 	foreach(lc, pstmt->extension_state)
 	{
 		DefElem    *item = lfirst_node(DefElem, lc);
@@ -88,6 +110,8 @@ fw_plan_fetch(const PlannedStmt *pstmt, uint8 *digest)
 			memcpy(digest + len, &item->hashValue, 4);
 			len += 4;
 		}
+		else if (item->cacheId == FW_RISK_CARRIER_ID)
+			*risks = item->hashValue;
 	}
 	return len == FW_DIGEST_LEN;
 #endif
