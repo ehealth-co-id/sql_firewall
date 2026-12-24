@@ -30,19 +30,18 @@ one() {
 			cp rules/sql_firewall_rules.so "/modules/$name.so"
 			rm rules/*.o rules/*.so
 		}
-		variant report /src/rules/sql_firewall_rules.c
-		variant allow /src/rules/sql_firewall_rules.c -DFW_KEYS_REPORT_ONLY=false
+		variant real /src/rules/sql_firewall_rules.c
 		variant limit /src/test/rules_test.c
 		variant abi /src/test/rules_test.c -DFW_TEST_ABI=99
 		variant renamed /src/test/rules_test.c "-DFW_TEST_CHECK=\\\"other\\\""
 		variant many /src/test/rules_test.c -DFW_TEST_MANY
-		head -c 20000 /modules/allow.so >/modules/short.so
+		head -c 20000 /modules/real.so >/modules/short.so
 		echo "not a library, but long enough to be looked at as if it were one" >/modules/text.so
 		cp "$(pg_config --pkglibdir)/pgcrypto.so" /modules/other.so 2>/dev/null ||
 			cp "$(pg_config --pkglibdir)/plpgsql.so" /modules/other.so
 		chown postgres "$(pg_config --pkglibdir)" && chmod -R a+rX /modules
 		if [ "$PART" = swap ]; then exec gosu postgres sh /src/test/swap-run.sh; fi
-		cp /modules/allow.so "$(pg_config --pkglibdir)/sql_firewall_rules.so"
+		cp /modules/real.so "$(pg_config --pkglibdir)/sql_firewall_rules.so"
 		exec gosu postgres sh /src/test/run.sh'
 }
 

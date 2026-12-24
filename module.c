@@ -257,34 +257,19 @@ fw_risk_flag(const char *name)
 	return 0;
 }
 
-/* The module's checks that fire on a query, and its keys. */
+/* The module's checks that fire on a query. */
 uint32
-fw_rules_assess(const Query *query, FwKeys *keys)
+fw_rules_assess(const Query *query)
 {
 	const FwRules *module = fw_rules();
 	uint32		fired;
 	uint32		flags = 0;
 
-	keys->count = 0;
 	if (!module)
 		return FW_TRAIT_UNASSESSED;
 	fired = module->assess(query);
 	for (int i = 0; module->checks[i]; i++)
 		if (fired & ((uint32) 1 << i))
 			flags |= check_flags[i];
-	if (module->keys)
-	{
-		int			count = module->keys(query, fw_digest_query, keys->digests,
-										 FW_MAX_KEYS);
-
-		keys->count = Max(0, Min(count, FW_MAX_KEYS));
-	}
 	return flags;
-}
-
-/* May keys allow a statement, or only be reported? */
-bool
-fw_keys_report_only(void)
-{
-	return !rules || rules->keys_report_only;
 }

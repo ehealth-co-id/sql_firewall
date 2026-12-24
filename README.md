@@ -324,8 +324,7 @@ statement.
 - For `SELECT`, `INSERT`, `UPDATE`, `DELETE` and `MERGE` the digest covers the
   query tree after name resolution and view expansion. Letter case, aliases, the
   order of `AND` and `OR` operands, the length of an `IN` list of two or more
-  constants (`IN (1)` is `= 1`, which is another statement; see
-  [generalizers](#changing-rules-without-a-restart)), the number of
+  constants (`IN (1)` is `= 1`, which is another statement), the number of
   `VALUES` rows and ordinary constants do not matter.
 - These constants do matter: booleans, values of `reg*` types, and every
   constant of a statement that calls a sensitive function or turns text into a
@@ -384,8 +383,7 @@ it, because a rule would allow it in every database of the set. This includes
 ## Changing rules without a restart
 
 The risk checks (`no_where`, `constant_or`, `constant_and`, `union` and
-`listed_function`) and *generalizers*, which let the rule of one statement allow
-a similar one, are in a second library, `sql_firewall_rules`. Each connection
+`listed_function`) are in a second library, `sql_firewall_rules`. Each connection
 opens it once, so a new file takes effect for new connections; open ones, pooled
 ones included, keep the old.
 
@@ -412,15 +410,7 @@ If the file is missing or cannot be used, the server log says why, and:
   formed from them or allows them, and they are no candidates. An observed one
   loses the trait when it runs again with the module; an approved one keeps it.
 
-The module has one generalizer: a rule for `x IN (1, 2)` also allows `x = 3`,
-which is what `x IN (3)` means. It covers statements with at most three such
-comparisons on which no check fires. Refusing the list's rule stops it. As
-shipped it only reports: in `permissive` and `enforcing` the log says "a similar
-rule would allow it". To let it allow them in `enforcing`, build with
-`COPT=-DFW_KEYS_REPORT_ONLY=false`.
-
-To write a check or generalizer, see `sql_firewall_rules.h` and
-`rules/sql_firewall_rules.c`.
+To write a check, see `sql_firewall_rules.h` and `rules/sql_firewall_rules.c`.
 
 ## Upgrade and uninstall
 

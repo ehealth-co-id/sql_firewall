@@ -27,7 +27,6 @@
 #define FW_RISK_CARRIER_ID	(-0x4658)
 #define FW_FUNCTION_CARRIER_ID	(-0x4659)
 #define FW_SPLIT_CARRIER_ID	(-0x465A)	/* the base, then the filters */
-#define FW_KEY_CARRIER_ID	(-0x465B)
 
 /* digest number i of a split: the base is the first */
 static const uint8 *
@@ -47,28 +46,6 @@ set_split_word(FwSplit *split, int i, int word, uint32 value)
 
 #define WORDS_PER_DIGEST	(FW_DIGEST_LEN / 4)
 
-/* The same for the keys, whose count grows with them. */
-static void
-set_key_word(FwKeys *keys, int words, uint32 value)
-{
-	int			i = words / WORDS_PER_DIGEST;
-
-	if (i >= FW_MAX_KEYS)
-		return;
-	memcpy(keys->digests[i] + 4 * (words % WORDS_PER_DIGEST), &value, 4);
-	keys->count = (words + 1) / WORDS_PER_DIGEST;
-}
-
-static uint32
-get_key_word(const FwKeys *keys, int word)
-{
-	uint32		value;
-
-	memcpy(&value, keys->digests[word / WORDS_PER_DIGEST] +
-		   4 * (word % WORDS_PER_DIGEST), 4);
-	return value;
-}
-
 static void
 end_split(FwSplit *split, int words)
 {
@@ -81,10 +58,8 @@ end_split(FwSplit *split, int words)
 
 void
 fw_plan_attach(PlannedStmt *pstmt, const uint8 *digest, uint32 risks,
-			   const List *functions, const FwSplit *split,
-			   const FwKeys *keys)
+			   const List *functions, const FwSplit *split)
 {
-	int			key_words = keys->count * WORDS_PER_DIGEST;
 	int			split_words = split->split ?
 		(split->nfilters + 1) * WORDS_PER_DIGEST : 0;
 
@@ -110,11 +85,6 @@ fw_plan_attach(PlannedStmt *pstmt, const uint8 *digest, uint32 risks,
 													 (Node *) makeInteger((int32) word),
 													 -1));
 	}
-	for (int i = 0; i < key_words; i++)
-		pstmt->extension_state = lappend(pstmt->extension_state,
-										 makeDefElem("sql_firewall_key",
-													 (Node *) makeInteger((int32) get_key_word(keys, i)),
-													 -1));
 	if (functions != NIL)
 		pstmt->extension_state = lappend(pstmt->extension_state,
 										 makeDefElem("sql_firewall_functions",
@@ -125,12 +95,12 @@ fw_plan_attach(PlannedStmt *pstmt, const uint8 *digest, uint32 risks,
 
 	/* one allocation: the digests take many items */
 	int			digest_words = FW_DIGEST_LEN / 4;
-	PlanInvalItem *items = palloc0((1 + split_words + key_words +
+	PlanInvalItem *items = palloc0((1 + split_words +
 									digest_words) *
 								   sizeof(PlanInvalItem));
 	PlanInvalItem *item = items;
 
-	for (int i = 0; i < 1 + split_words + key_words + digest_words; i++)
+	for (int i = 0; i < 1 + split_words + digest_words; i++)
 		items[i].type = T_PlanInvalItem;
 
 	item->cacheId = FW_RISK_CARRIER_ID;
@@ -151,13 +121,6 @@ fw_plan_attach(PlannedStmt *pstmt, const uint8 *digest, uint32 risks,
 		item->cacheId = FW_SPLIT_CARRIER_ID;
 		memcpy(&item->hashValue, split_digest(split, i / WORDS_PER_DIGEST) +
 			   4 * (i % WORDS_PER_DIGEST), 4);
-		pstmt->invalItems = lappend(pstmt->invalItems, item++);
-	}
-
-	for (int i = 0; i < key_words; i++)
-	{
-		item->cacheId = FW_KEY_CARRIER_ID;
-		item->hashValue = get_key_word(keys, i);
 		pstmt->invalItems = lappend(pstmt->invalItems, item++);
 	}
 
@@ -194,16 +157,14 @@ read_hex(const char *hex, uint8 *digest)
  */
 bool
 fw_plan_fetch(const PlannedStmt *pstmt, uint8 *digest, uint32 *risks,
-			  List **functions, FwSplit *split, FwKeys *keys)
+			  List **functions, FwSplit *split)
 {
 	ListCell   *lc;
 	int			words = 0;
-	int			key_words = 0;
 
 	*risks = 0;
 	*functions = NIL;
 	memset(split, 0, sizeof(*split));
-	keys->count = 0;
 
 #if PG_VERSION_NUM >= 190000
 	foreach(lc, pstmt->extension_state)
@@ -214,8 +175,6 @@ fw_plan_fetch(const PlannedStmt *pstmt, uint8 *digest, uint32 *risks,
 			*risks = intVal(item->arg);
 		else if (strcmp(item->defname, "sql_firewall_functions") == 0)
 			*functions = (List *) item->arg;
-		else if (strcmp(item->defname, "sql_firewall_key") == 0)
-			set_key_word(keys, key_words++, (uint32) intVal(item->arg));
 		else if (strcmp(item->defname, "sql_firewall_split") == 0)
 		{
 			set_split_word(split, words / WORDS_PER_DIGEST,
@@ -251,8 +210,6 @@ fw_plan_fetch(const PlannedStmt *pstmt, uint8 *digest, uint32 *risks,
 			*risks = item->hashValue;
 		else if (item->cacheId == FW_FUNCTION_CARRIER_ID)
 			*functions = lappend_oid(*functions, item->hashValue);
-		else if (item->cacheId == FW_KEY_CARRIER_ID)
-			set_key_word(keys, key_words++, item->hashValue);
 		else if (item->cacheId == FW_SPLIT_CARRIER_ID)
 		{
 			set_split_word(split, words / WORDS_PER_DIGEST,

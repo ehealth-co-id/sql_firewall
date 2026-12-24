@@ -51,7 +51,7 @@ has 'no module: the log says so' "$(cat /tmp/swap.log)" 'sql_firewall has no rul
 swap limit
 equals 'swapped in: a new session has it' "$(sql -c "$blocking" | tail -1)" has_limit
 equals 'an open session keeps the module, a new one has the next' \
-	"$(sql -c "$blocking" -c "\\! cp /modules/allow.so $lib/n.so; mv $lib/n.so $lib/sql_firewall_rules.so; psql -XqAt -c '$blocking'" -c "$blocking" | tr '\n' ' ')" \
+	"$(sql -c "$blocking" -c "\\! cp /modules/real.so $lib/n.so; mv $lib/n.so $lib/sql_firewall_rules.so; psql -XqAt -c '$blocking'" -c "$blocking" | tr '\n' ' ')" \
 	'has_limit unresolved_check has_limit '
 swap limit
 equals 'an open session keeps it when it is removed' \
@@ -78,10 +78,10 @@ swap limit
 equals 'and back' "$(sql -c "$blocking" | tail -1)" has_limit
 
 # A file cut short anywhere must not crash the server, as opening it can.
-size=$(stat -c %s /modules/allow.so)
+size=$(stat -c %s /modules/real.so)
 cut=0
 for part in 0 1 63 64 65 $(seq 100 $((size / 30)) "$size") $((size - 64)) $((size - 1)); do
-	head -c "$part" /modules/allow.so >"$lib/n.so" && mv "$lib/n.so" "$lib/sql_firewall_rules.so"
+	head -c "$part" /modules/real.so >"$lib/n.so" && mv "$lib/n.so" "$lib/sql_firewall_rules.so"
 	[ "$(sql -c "$blocking" | tail -1)" = unresolved_check ] || cut="$cut $part"
 done
 equals 'cut short anywhere: not used' "$cut" 0
@@ -109,7 +109,7 @@ blocked 'guard: and still block without it' -c 'SELECT i FROM t2'
 wait_saved
 row="SELECT concat_ws(' ', checks, traits) FROM sql_firewall.statements WHERE convert_from(query, 'UTF8') LIKE '%OR%'"
 equals 'without the module: marked unassessed' "$(sql -c "$row")" '{} {unassessed}'
-swap report
+swap real
 allowed 'seen again with the module' -c 'SELECT i FROM t WHERE i = 3 OR 1 = 1'
 wait_saved
 equals 'assessed after all' "$(sql -c "$row")" '{constant_or} {}'
@@ -122,79 +122,6 @@ mode guard
 sql -c "ALTER ROLE app SET sql_firewall.guard_checks = 'has_limit'" >/dev/null
 blocked 'guard: without the module everything without a rule is blocked' -c 'SELECT i FROM t WHERE i = 3'
 sql -c "ALTER ROLE app RESET sql_firewall.guard_checks" -c 'SELECT sql_firewall_reset()' >/dev/null
-
-# ---------------- a list also allows one item ----------------
-# learned|asked|A allowed, B blocked
-cat >/tmp/cases <<'SQL'
-SELECT 1 a, i FROM t WHERE i IN (1, 2)|SELECT 1 a, i FROM t WHERE i = 3|A
-SELECT 2 a, i FROM t WHERE b IN (1, 2)|SELECT 2 a, i FROM t WHERE b IN (3)|A
-SELECT i, b FROM t WHERE b IN (1, 2)|SELECT i, b FROM t WHERE b = 3|A
-SELECT i, s FROM t WHERE s IN (1, 2)|SELECT i, s FROM t WHERE s = 3|A
-SELECT i, n FROM t WHERE n IN (1, 2)|SELECT i, n FROM t WHERE n = 3|A
-SELECT i, n, n FROM t WHERE n IN (1.5, 2.5)|SELECT i, n, n FROM t WHERE n = 3.5|A
-SELECT i, v FROM t WHERE v IN ('a', 'b')|SELECT i, v FROM t WHERE v = 'c'|A
-SELECT i, v, v FROM t WHERE v IN ('a'::text, 'b'::text)|SELECT i, v, v FROM t WHERE v = 'c'::text|A
-SELECT i, x FROM t WHERE x IN ('a', 'b')|SELECT i, x FROM t WHERE x = 'c'|A
-SELECT i, c FROM t WHERE c IN ('a', 'b')|SELECT i, c FROM t WHERE c = 'c'|A
-SELECT i, d FROM t WHERE d IN ('2026-01-01', '2026-01-02')|SELECT i, d FROM t WHERE d = '2026-01-03'|A
-SELECT i, u FROM t WHERE u IN ('00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000002')|SELECT i, u FROM t WHERE u = '00000000-0000-0000-0000-000000000003'|A
-SELECT i, p FROM t WHERE p IN (1, 2)|SELECT i, p FROM t WHERE p = 3|A
-SELECT i, k FROM t WHERE k IN ('a', 'b')|SELECT i, k FROM t WHERE k = 'c'|A
-SELECT i, x, x FROM t WHERE lower(x) IN ('a', 'b')|SELECT i, x, x FROM t WHERE lower(x) = 'c'|A
-SELECT i, b, x FROM t WHERE i NOT IN (1, 2)|SELECT i, b, x FROM t WHERE i <> 3|A
-SELECT b, i FROM t WHERE i IN (1, 2) AND v IN ('a', 'b')|SELECT b, i FROM t WHERE i = 3 AND v = 'c'|A
-SELECT b, s FROM t WHERE i IN (1, 2) AND v = 'a'|SELECT b, s FROM t WHERE v = 'c' AND i = 3|A
-SELECT t.b, t.n FROM t JOIN t2 ON t.i = t2.i WHERE t2.b IN (1, 2)|SELECT t.b, t.n FROM t JOIN t2 ON t.i = t2.i WHERE t2.b = 3|A
-SELECT i FROM t2 WHERE i IN (SELECT i FROM t WHERE b IN (1, 2))|SELECT i FROM t2 WHERE i IN (SELECT i FROM t WHERE b = 3)|A
-DELETE FROM t WHERE b IN (-1, -2)|DELETE FROM t WHERE b = -3|A
-UPDATE t SET b = 1 WHERE i IN (-1, -2)|UPDATE t SET b = 1 WHERE i = -3|A
-PREPARE q(bigint, bigint) AS SELECT s, i FROM t WHERE b IN ($1, $2); EXECUTE q(1, 2)|PREPARE q(bigint) AS SELECT s, i FROM t WHERE b = $1; EXECUTE q(1)|A
-PREPARE q AS SELECT s, v FROM t WHERE v IN ($1, $2); EXECUTE q('a', 'b')|PREPARE q AS SELECT s, v FROM t WHERE v = $1; EXECUTE q('a')|A
-SELECT s, b FROM t WHERE i = 1|SELECT s, b FROM t WHERE i IN (1, 2)|B
-SELECT s, n FROM t WHERE i IN (1, 2)|SELECT s, n FROM t WHERE i = 3 OR 1 = 1|B
-SELECT s, x FROM t WHERE i IN (1, 2)|SELECT s, x, v FROM t WHERE i = 3|B
-SELECT s, d FROM t WHERE i IN (1, 2)|SELECT s, d FROM t WHERE b = 3|B
-SELECT s, u FROM t WHERE i IN (1, 2)|SELECT s, u FROM t WHERE i = b|B
-SELECT s, u, i FROM t WHERE i IN (1, 2)|SELECT s, u, i FROM t WHERE i > 3|B
-SELECT s, k FROM t WHERE i IN (1, 2)|SELECT s, k FROM t WHERE i <> 3|B
-SELECT s, c, i FROM t WHERE i IN (1, 2)|SELECT s, c, i FROM t WHERE i = 3 UNION SELECT s, c, i FROM t|B
-SELECT s, i, current_setting('work_mem') FROM t WHERE i IN (1, 2)|SELECT s, i, current_setting('work_mem') FROM t WHERE i = 1|B
-SELECT i, i, i FROM t2 WHERE i IN (1, 2)|SELECT i, i, i FROM t WHERE i = 3|B
-SQL
-run() { psql -X -q -At -U app -v ON_ERROR_STOP=1 -c "$1" 2>&1; }
-mode learning
-while IFS='|' read -r learned asked expected; do
-	out=$(run "$learned" </dev/null) || not_ok "learn: $learned" "$out"
-done </tmp/cases
-allowed 'learn: one to be refused' -c 'SELECT n, n FROM t WHERE i IN (1, 2)'
-wait_saved
-sql -c "SELECT sql_firewall_refuse(dbname, rolename, digest) FROM sql_firewall.statements WHERE convert_from(query, 'UTF8') LIKE 'SELECT n, n %'" >/dev/null
-wait_saved
-# check NAME EXPECTED-FOR-A
-check() {
-	while IFS='|' read -r learned asked expected; do
-		[ "$expected" = A ] && expected=$2
-		out=$(run "$asked" </dev/null) && got=A || got=B
-		if [ "$got" = "$expected" ]; then ok "$1: $asked"; else not_ok "$1: $asked" "expected $expected: $out"; fi
-	done </tmp/cases
-}
-mode enforcing
-swap report
-: >/tmp/swap.log
-check 'report only' B
-equals 'report only: each is logged' "$(grep -c 'LOG:  sql_firewall: a similar rule would allow it' /tmp/swap.log)" "$(grep -c '|A$' /tmp/cases)"
-swap allow
-check 'allow' A
-blocked 'a refused list stops it' -c 'SELECT n, n FROM t WHERE i = 3'
-mode permissive
-sql -c "DELETE FROM sql_firewall.statements WHERE status IN ('pending', 'observed')" >/dev/null
-sql -c "SELECT sql_firewall_delete(dbname, rolename, digest) FROM sql_firewall.sql_firewall_statements WHERE status IN ('pending', 'observed')" >/dev/null
-: >/tmp/swap.log
-allowed 'permissive runs it' -c 'SELECT 1 a, i FROM t WHERE i = 3'
-has 'permissive reports it' "$(cat /tmp/swap.log)" 'a similar rule would allow it'
-rm "$lib/sql_firewall_rules.so"
-mode enforcing
-blocked 'without the module, as before' -c 'SELECT 1 a, i FROM t WHERE i = 3'
 
 equals 'the server never restarted' "$(sql -c 'SELECT pg_postmaster_start_time()')" "$started"
 pg_ctl stop -s -m fast

@@ -316,27 +316,6 @@ fw_store_check(const FwKey *key)
 	return result;
 }
 
-/* Leave only the keys that the owner has a rule for, approved or refused. */
-void
-fw_store_keep_ruled(const FwKey *owner, FwKeys *keys)
-{
-	FwKey		key = *owner;
-	int			kept = 0;
-
-	LWLockAcquire(fw->lock, LW_SHARED);
-	for (int i = 0; i < keys->count; i++)
-	{
-		FwEntry    *entry;
-
-		memcpy(key.digest, keys->digests[i], FW_DIGEST_LEN);
-		entry = hash_search(fw_rules, &key, HASH_FIND, NULL);
-		if (entry && is_loaded(entry->status))
-			memmove(keys->digests[kept++], keys->digests[i], FW_DIGEST_LEN);
-	}
-	LWLockRelease(fw->lock);
-	keys->count = kept;
-}
-
 /*
  * Give each of a rules module's checks a flag, the same one for a name in every
  * session until a restart, and note the name for processes without the module.

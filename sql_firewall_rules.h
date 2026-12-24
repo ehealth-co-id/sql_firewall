@@ -15,10 +15,7 @@
 #include "sql_firewall.h"
 
 /* Change this whenever a module built before could be misread. */
-#define FW_RULES_ABI 1
-
-/* The exact digest of a query; false if it has none that may be generalized. */
-typedef bool (*FwDigestFn) (const Query *query, uint8 *digest);
+#define FW_RULES_ABI 2
 
 /*
  * What the functions return must depend only on what the exact digest covers,
@@ -38,14 +35,6 @@ typedef struct FwRules
 
 	/* the checks that fire: 1 << i for checks[i] */
 	uint32		(*assess) (const Query *query);
-
-	/*
-	 * Digests of other statements whose approved rules may allow this one, or
-	 * NULL.  Returns how many, at most max.
-	 */
-	int			(*keys) (const Query *query, FwDigestFn digest,
-						 uint8 (*out)[FW_DIGEST_LEN], int max);
-	bool		keys_report_only;	/* log what they would allow */
 } FwRules;
 
 /*

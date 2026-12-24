@@ -95,7 +95,6 @@ typedef struct Statement
 	const List *functions;		/* that it calls */
 	const Node *utility;		/* of a utility statement */
 	const FwSplit *split;		/* of an optimizable one */
-	const FwKeys *keys;			/* of an optimizable one */
 	struct CachedUses *cached;	/* where uses came from */
 	bool		ddl;
 } Statement;
@@ -722,33 +721,6 @@ template_refusal(const Record *record, const Statement *statement)
  * that has none?  Like templates, only if no check fires on it.  A refused one
  * stops it.
  */
-static bool
-other_rule_allows(const Record *record, const Statement *statement)
-{
-	FwKey		key = record->key;
-	bool		allowed = false;
-
-	if (!statement->keys ||
-		(record->risks & ~FW_TRAITS))
-		return false;
-	for (int i = 0; i < statement->keys->count; i++)
-	{
-		memcpy(key.digest, statement->keys->digests[i], FW_DIGEST_LEN);
-		switch (fw_store_check(&key))
-		{
-			case FW_ALLOWED:
-				allowed = true;
-				break;
-			case FW_NO_RULE:
-				break;
-			case FW_NOT_LOADED:
-			case FW_IS_REFUSED:
-				return false;
-		}
-	}
-	return allowed;
-}
-
 /* A statement that can't be told from others: no rule can allow it. */
 static void
 reject_unfingerprinted(FwKind kind, const Statement *statement)
@@ -857,38 +829,24 @@ report_template(const Record *record, const Statement *statement,
 		reason = "a template would allow it";
 	else if (strcmp(reason, "table not enabled") == 0)
 		reason = "a template would allow it, if its tables were enabled";
-	else if (other_rule_allows(record, statement))
-		reason = "a similar rule would allow it";
 	else
 		return;
 	report_allowing(reason, record, text, checks);
 }
 
 /*
- * May a parent, a template or a similar rule allow a statement without a rule
- * when enforcing?  Otherwise *why says why no template does.
+ * May a parent or a template allow a statement without a rule when enforcing?
+ * Otherwise *why says why no template does.
  */
 static bool
 allowed_without_rule(const Record *record, const Statement *statement,
-					 uint32 checks, const char **why)
+					 const char **why)
 {
 	*why = template_refusal(record, statement);
-	if (*why == NULL)
-	{
-		log_decision("allowed by template", FW_KIND_QUERY, record->key.digest,
-					 record->risks, statement);
-		return true;
-	}
-	if (!other_rule_allows(record, statement))
+	if (*why != NULL)
 		return false;
-	if (fw_keys_report_only())
-	{
-		report_allowing("a similar rule would allow it", record,
-						statement_text(statement), checks);
-		return false;
-	}
-	log_decision("allowed by a similar rule", FW_KIND_QUERY,
-				 record->key.digest, record->risks, statement);
+	log_decision("allowed by template", FW_KIND_QUERY, record->key.digest,
+				 record->risks, statement);
 	return true;
 }
 
@@ -906,7 +864,7 @@ check_missed(FwCheck check, FwKind kind, uint32 risks, Statement *statement,
 	/* when enforcing, a parent or a template may still allow it */
 	if (fw_mode == FW_MODE_ENFORCING && check == FW_NO_RULE &&
 		kind == FW_KIND_QUERY)
-		templated = allowed_without_rule(record, statement, checks, &why);
+		templated = allowed_without_rule(record, statement, &why);
 	/* reported with the others, but it says nothing of the statement */
 	if (fw_mode == FW_MODE_GUARD)
 		checks |= guard_mask() & FW_RISK_UNRESOLVED;
@@ -1137,7 +1095,6 @@ fw_planner(Query *parse, const char *query_string, int cursorOptions,
 {
 	uint8		digest[FW_DIGEST_LEN];
 	FwSplit		split;
-	FwKeys		keys;
 	bool		fingerprinted = false;
 	uint32		risks = 0;
 	List	   *functions = NIL;
@@ -1146,16 +1103,7 @@ fw_planner(Query *parse, const char *query_string, int cursorOptions,
 	/* before planning, which scribbles on the query */
 	if (is_active())
 		fingerprinted = fw_fingerprint_query(parse, digest, &risks, &functions,
-											 &split, &keys);
-	/* mostly there is none, and then the plan need not carry any */
-	if (fingerprinted && keys.count > 0)
-	{
-		FwKey		owner;
-
-		make_key(&owner, FW_KIND_QUERY, digest);
-		fw_store_keep_ruled(&owner, &keys);
-	}
-
+											 &split);
 #if PG_VERSION_NUM >= 190000
 	if (prev_planner)
 		result = prev_planner(parse, query_string, cursorOptions, boundParams,
@@ -1172,7 +1120,7 @@ fw_planner(Query *parse, const char *query_string, int cursorOptions,
 #endif
 
 	if (fingerprinted)
-		fw_plan_attach(result, digest, risks, functions, &split, &keys);
+		fw_plan_attach(result, digest, risks, functions, &split);
 	return result;
 }
 
@@ -1187,13 +1135,10 @@ check_query(QueryDesc *queryDesc, Record *record)
 	uint32		risks;
 	List	   *functions;
 	FwSplit		split;
-	FwKeys		keys;
-	bool		known = fw_plan_fetch(pstmt, digest, &risks, &functions, &split,
-									  &keys);
+	bool		known = fw_plan_fetch(pstmt, digest, &risks, &functions, &split);
 
 	statement.plan = pstmt;
 	statement.split = known ? &split : NULL;
-	statement.keys = known ? &keys : NULL;
 	statement.functions = known ? functions : NIL;
 	check_statement(FW_KIND_QUERY, known ? digest : NULL, risks, &statement,
 					record);
@@ -1213,11 +1158,10 @@ check_explained(QueryDesc *queryDesc)
 	uint32		risks;
 	List	   *functions;
 	FwSplit		split;
-	FwKeys		keys;
 	FwKey		key;
 	uint32		checks;
 
-	if (!fw_plan_fetch(pstmt, digest, &risks, &functions, &split, &keys))
+	if (!fw_plan_fetch(pstmt, digest, &risks, &functions, &split))
 		return;
 	make_key(&key, FW_KIND_QUERY, digest);
 	if (fw_store_check(&key) == FW_ALLOWED)

@@ -3,8 +3,6 @@ Unreleased
 	* Move the risk checks to a rules module, sql_firewall_rules, which can be
 	  replaced without a restart.  It is a package of its own, which the main
 	  one needs.  Without it statements are marked unassessed.
-	* Its first generalizer reports, or allows, one item where a rule has an
-	  IN list.
 	* A name in sql_firewall.guard_checks that no check has now makes guard
 	  block every statement without a rule; it was ignored.
 
