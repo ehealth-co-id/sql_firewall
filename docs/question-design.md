@@ -1,8 +1,8 @@
 # Draft design: keep the statement, derive the rest
 
-Status: draft. Step 1, the tree, worked as a prototype, which is not in this
-repository. Nothing is shipped or removed. Production figures are kept out of
-this file. Once built, fold it into [DESIGN.md](DESIGN.md).
+Status: draft. Keeping each statement's tree was released in 1.1; the rest is not
+built. What is built is described in [DESIGN.md](DESIGN.md). Production figures
+are kept out of this file.
 
 ## Theory
 
@@ -63,8 +63,8 @@ House rules:
    swapped.**
 2. Only Read knows PostgreSQL's structures, so version differences stop there.
 3. Think has no side effects, catalogs or settings. It runs without a server.
-4. **What is matched depends only on what was hashed.** So it is the same for the
-   same digest, in every database, and can be kept by digest.
+4. **Our tree is what is hashed.** So whatever is derived from it is the same for
+   the same digest, in every database, and can be kept by digest.
 5. Nothing derived is the only copy.
 6. A new idea is a function in Think. What it finds becomes rows, filled in from
    the trees. No column, no carrier, no relearning. An idea that needs more has to
@@ -80,49 +80,20 @@ Row, column or nothing:
 | The statement, whose parts mean nothing without their nesting | One value, whole | `tree` |
 | An extract of one rule | Nothing, until something needs it. Then it is filled in from the tree | `frame`, `parts` |
 
-## Our tree
+The tree is built: see [DESIGN.md](DESIGN.md#trees). Later `base` and `filters`
+go, and `traits` shrinks to the one mark that needs the catalogs, a volatile
+function.
 
-The walk that makes the digest already writes the whole statement, through six
-small functions, and then drops it. Record the same walk with its boundaries:
+When questions arrive (step 4):
 
-- **Stripped of the boundaries, it is what was hashed.** So a tree can always be
-  checked against its digest, as in git: named by hash, content kept.
-- **Notes** hold what the catalogs said at that moment: this function is volatile,
-  this is a view. Stripping drops them too, so **no exact digest changes**. The
-  digest does not cover them and they go stale: the prototype found the same
-  digest with other notes after a function was changed. So by rule 4 they serve
-  only the marks a person reads, never a match.
-- **No values.** Constants are left out, as in the display text. A statement that
-  calls a sensitive function is hashed with its values, so its tree is not kept
-  and it is matched exactly, as today.
-- **Made when it has to be stored:** the rule, looked up while planning, is missing
-  or has no tree yet. So an approved statement that has one never makes it again.
-  If a cached plan without a tree has to be stored, it is stored without, and gets
-  its tree when it is next planned.
-- **Made once per digest and session as well, when questions arrive** (step 4).
-  Only the question is kept. By rule 4 it stays valid as long as the session.
-  Today a new type, function or schema makes everything kept stale, and each
-  temporary table adds a type, so one session using them makes every session of
-  its database start over. Then only the list of functions called is made again.
+- **A question is derived once per digest and session,** and by rule 4 it stays
+  valid that long. Today a new type, function or schema makes everything kept
+  stale, and each temporary table adds a type, so one session using them makes
+  every session of its database start over. Then only the list of functions
+  called is made again.
 - **Every plan carries its question, with a rule or without.** Rules belong to the
   current role, and a cached plan may be run by another role, or after its rule is
-  deleted. The price is a tree for each statement a new session plans, which short
-  connections feel, so step 4 has to measure it.
-- **Its format has a version, in front.** It is stored, so a later one has to be
-  told apart. The prototype has none yet.
-- **One that is too large is stored empty,** so that it is not tried again every
-  time the statement is planned.
-- **The walker is compiled twice** from one source, with and without recording. A
-  test for "am I recording?" made the ordinary digest 12% slower; two copies cost
-  nothing measurable.
-- **Small enough.** On the regression suite half are under 533 bytes and 99% under
-  13 kB, or 2.3 kB compressed. Making one takes 16 us at the median and 0.5 ms or
-  more for 1% of them. The digest alone takes 3.6 us and 0.1 ms.
-- **One column, `tree`,** in `statements`. `base`, `filters` and `traits` go, and
-  `frame` and `parts` are not added now. In shared memory only until saved.
-- **Rules from before, approved or refused, get their tree when their statement
-  next runs,** in any mode. Refused ones need it too, as refusing has to find the
-  question to remove.
+  deleted.
 
 ## The rules module
 
@@ -135,8 +106,7 @@ answers can't be worked out again for a rule already stored.
         int                abi;
         const char        *build;
         const char *const *marks;      /* names, for a person */
-        /* question, frame, parts and marks of a tree; false if it has none.
-           Only the marks may look at notes. */
+        /* question, frame, parts and marks of a tree; false if it has none */
         bool  (*derive) (const uint8 *tree, int len, FwDerived *out);
         /* the rule that covers stmt, or -1 */
         int   (*covers) (const FwDerived *stmt,
@@ -152,15 +122,21 @@ answers can't be worked out again for a rule already stored.
 - **Workers still never open the module.** They only copy rows.
 - **The plan carries what `derive()` made as one piece,** so a new idea needs
   nothing there.
-- **`covers()` needs no notes.** It has to know which items of a rule may be left
+- **Opening it costs every new connection** about 0.5 ms of CPU, 3% of connecting
+  and running one query. A pool does not notice. The server could open the module
+  once, at its start, and a connection only if the file was replaced since. A
+  prototype did, and new connections then cost less than with 1.0 if OpenSSL was
+  set up at the start as well.
+- **`covers()` needs no catalogs.** It has to know which items of a rule may be left
   out. Instead of asking whether a function is volatile, only plain columns may.
 - **The scorer is the same code,** compiled on its own and run over exported
   trees. A scorer written separately can disagree with the firewall unnoticed.
 - **Without a usable module** rules, `unknown_table`, `unknown_function` and
   `unknown_utility` work as they do now. Nothing is covered, and `guard` blocks
   if it was told to use `unknown_question`.
-- **Gone:** `assess(Query)`, `keys()`, the "unassessed" state, and the walks in
-  `traits.c` and `risk.c`.
+- **Gone:** `assess(Query)`, the "unassessed" state and the walk in `risk.c`.
+  `traits.c` stays for the functions called, also those behind operators and
+  casts, and whether one is volatile.
 
 ## One owner per question
 
@@ -200,7 +176,7 @@ tables and columns (a column keeps only the number of its table), the number of
 plain columns, operand types, and repeated equal conditions.
 
 Whether a column is a key does not count. Telling keys apart made the description
-longer and stopped little more, and it would have needed a note.
+longer and stopped little more, and only the catalogs know it.
 
 A known question is a row in `objects`, like a known table: `action` is
 `question` and the name is its digest. Learning, approving, loading and the limit
@@ -245,28 +221,20 @@ Each part makes a prediction that step 3 checks.
 
 | # | Step | Go on if |
 |---|---|---|
-| 1 | Prototype the tree. **Done** | All 206,971 statements with a tree, planned on 15 to 19, hash once stripped to the digest that today's code makes. `base` and `filters` can be worked out from it |
-| 2 | **A release that only keeps trees** | Digests are those of 1.0.0, but for what two runs of 1.0.0 differ in. An approved statement that has its tree makes no new one and costs no more, in a short session too |
+| 1 | Prototype the tree. **Done** | |
+| 2 | A release that only keeps trees. **Done,** 1.1 | |
 | 3 | The scorer. Check the predictions, settle what a question is, and `covers()` against templates | They hold, and new questions dry up. Proposed: on the last day, under 10% of new statements on known tables ask one |
 | 4 | One release: the module reads trees, the six go with their columns | All tests, and a fixed file of attacks. The first plan of a statement in a session costs no more than before, measured with short connections and with temporary tables |
 | 5 | `unknown_question` report only, then one role in `guard` | A person can read what it reports |
 
-Step 2 comes first because step 3 needs the trees of real statements. It is no
-race: only statements that never run again stay without a tree. If step 3 fails,
-questions are dropped, and steps 2 and 4 are still worth doing.
-
-For step 2:
-
-- Leave `keys()` out. It is not released, and step 4 removes it.
-- Take two things from the `containment` branch: the larger first block for
-  scratch memory, as recording needs more of it, and how the library works before
-  `ALTER EXTENSION ... UPDATE` has run.
+Step 3 needs the trees of real statements. If it fails, questions are dropped,
+and step 4 is still worth doing.
 
 ## Open questions
 
-1. **The largest tree to keep.** The regression suite has one of 80 kB. Set the
-   limit from an application's statements; above it a statement is matched
-   exactly.
+1. **The largest tree to keep.** 1.1 keeps up to 32 kB; the regression suite has
+   one of 78 kB. Check the limit against an application's statements. Above it a
+   statement is matched exactly.
 2. **The limit.** Questions share the 20,000 known objects with tables and
    functions, and count twice during a swap.
 3. **The list of actions** in `objects` is fixed by a `CHECK`. Widening it once is
@@ -284,10 +252,9 @@ For step 2:
    what is no plain `SELECT`.
 5. **Views.** Is a view one table, or the question inside it? The hashed part says
    which subquery is a view: from 16 on by its kind, on 15 by the view's own two
-   entries at the head of its list of tables. So no note is needed, but the two
-   forms have to give the same question.
-6. **Marks** must take casts through text, `current_user` and the like, and
-   `nextval` as changing: they have no note.
-7. **Short sessions.** If deriving costs them more than what is done today, the
+   entries at the head of its list of tables. The two forms have to give the same
+   question.
+6. **Short sessions.** The tree is there anyway, but `derive()` runs once for each
+   statement a new session plans. If that costs more than what is done today, the
    question of a rule could be read from shared memory instead. That takes one
    more column, so measure first.

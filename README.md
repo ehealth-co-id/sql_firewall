@@ -335,6 +335,11 @@ statement.
 Rules name objects, not OIDs, so they stay valid after an object is dropped and
 created again with the same definition.
 
+`statements.tree` holds what was hashed for a statement, without the constants
+the digest leaves out: `sha256(tree) = digest`. It is empty for a statement
+matched with its constants or too large, NULL until the statement runs again,
+and not used for any decision yet.
+
 ## Operating it
 
 Rules are the `approved` rows of `sql_firewall.statements`, so they are
@@ -386,6 +391,9 @@ The risk checks (`no_where`, `constant_or`, `constant_and`, `union` and
 `listed_function`) are in a second library, `sql_firewall_rules`. Each connection
 opens it once, so a new file takes effect for new connections; open ones, pooled
 ones included, keep the old.
+
+Opening it costs each new connection about 0.5 ms of CPU, which a connection
+pool does not notice.
 
 It is a package of its own. Update only that one, and no restart is needed. From
 source:
@@ -477,6 +485,7 @@ Tests run in containers with podman, so no local PostgreSQL is needed. Set
 ```sh
 test/in-container.sh 18    # one version
 test/all.sh                # 15 to 19, in parallel
+test/swap.sh               # replacing the rules module
 test/full.sh               # everything but the benchmarks, at once
 test/cassert.sh            # assertions and sanitizers
 test/upgrade.sh 15 18      # rules after pg_upgrade
@@ -492,10 +501,12 @@ packaging/build.sh deb 18   # or rpm
 packaging/test.sh deb 18
 ```
 
-To release, push a tag such as `v1.0.0` that starts with `default_version`. GitHub
+To release, push a tag such as `v1.1.0` that starts with `default_version`. GitHub
 Actions builds every package and attaches them to a draft release to publish.
 
-[docs/DESIGN.md](docs/DESIGN.md) explains how it works and what is not built.
+[docs/DESIGN.md](docs/DESIGN.md) explains how it works,
+[docs/question-design.md](docs/question-design.md) what may come next, and
+[CHANGELOG.md](CHANGELOG.md) what changed in each version.
 
 ## Authors and license
 

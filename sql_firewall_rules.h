@@ -1,7 +1,7 @@
 /*-------------------------------------------------------------------------
  *
  * sql_firewall_rules.h
- *		What the rules module gives the core.  See docs/rules-module-plan.md.
+ *		What the rules module gives the core.  See docs/DESIGN.md.
  *
  * Copyright (c) 2026, eHealth.co.id (Aksara Digital Indonesia, PT)
  *

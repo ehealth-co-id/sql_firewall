@@ -8,7 +8,7 @@
  * A node type this file does not know makes the whole statement unsupported.
  *
  * fingerprint_fields.txt lists how every field of every node is treated.
- * See docs/fingerprint-design.md.
+ * See docs/DESIGN.md.
  *
  * Copyright (c) 2026, eHealth.co.id (Aksara Digital Indonesia, PT)
  * Copyright (c) 2015, Uptime Technologies, LLC
