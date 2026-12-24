@@ -2,8 +2,9 @@
 
 	* Version 1.1
 	* Keep each statement's tree, the walk that makes its digest, in the new
-	  column statements.tree.  Needs ALTER EXTENSION UPDATE; the library works
-	  without it.
+	  column statements.tree, whose SHA-256 is now the digest.  Digests
+	  change, so statements learned with 1.0 have to be learned again.  Needs
+	  ALTER EXTENSION UPDATE.
 	* Reduce the CPU cost of fingerprinting and learning.
 	* Move the risk checks to a rules module, sql_firewall_rules, which can be
 	  replaced without a restart.  It is a package of its own, which the main

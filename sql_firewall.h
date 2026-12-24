@@ -23,7 +23,7 @@
 #define FW_DIGEST_LEN	32		/* SHA-256 */
 
 /* Change this whenever fingerprint.c encodes the same statement differently. */
-#define FW_ENCODING_VERSION	2
+#define FW_ENCODING_VERSION	3
 
 /* observed and pending statements kept in shared memory, and in the table */
 #define FW_MAX_SEEN		1000
@@ -442,17 +442,18 @@ extern bool fw_has_comment(const char *source, int location, int len);
 extern void fw_put_tokens(StringInfo out, const char *query);
 
 /* fingerprint.c */
+/*
+ * Given what was hashed, which is the statement's tree (fwtree.h); len is 0 if
+ * the statement is to get none.
+ */
+typedef void (*FwTreeFn) (const uint8 *digest, const char *tree, int len);
 extern bool fw_fingerprint_query(const Query *query, uint8 *digest,
 								 uint32 *risks, List **functions,
-								 FwSplit *split);
+								 FwSplit *split, FwTreeFn keep);
 extern bool fw_fingerprint_utility(const Node *stmt, const char *statement,
 								   uint8 *digest, uint32 *risks);
 extern void fw_sha256(const char *data, int len, uint8 *digest);
 extern void fw_forget_names(void);
-
-/* record.c, a second copy of fingerprint.c */
-extern void fw_tree(const Query *query, StringInfo tree);
-extern void record_forget_names(void);
 
 /* facts.c */
 extern List *fw_collect_uses(const PlannedStmt *pstmt, const List *functions);

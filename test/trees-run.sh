@@ -12,7 +12,7 @@ app() { psql -X -q -At -U app "$@" 2>&1; }
 made() {
 	for q; do printf '%s;\n' "$q"; done |
 		PGOPTIONS='-c client_min_messages=debug2' psql -X -q -At -U app 2>&1 |
-		grep -c 'sql_firewall made a tree'
+		grep -c 'sql_firewall keeps a tree'
 }
 # the length of the tree of the statement like $1, or "none" while it has none
 tree_of() {
@@ -76,8 +76,7 @@ wait_saved
 [ "$(tree_of 'SELECT v FROM t')" -gt 0 ] 2>/dev/null &&
 	ok 'a blocked statement gets one' || not_ok 'a blocked statement gets one' "$(tree_of 'SELECT v FROM t')"
 
-# the second copy of the encoder has to see a new list too, also in a session
-# that has used the old one
+# a session that has used the old list has to see the new one
 mode learning
 printf '%s\n' "SELECT lower('a') FROM t;" \
 	"\\! psql -Xqc \"ALTER SYSTEM SET sql_firewall.sensitive_functions = 'upper'\" -c 'SELECT pg_reload_conf()' >/dev/null; sleep 1" \
@@ -109,8 +108,9 @@ if [ -d /regress ]; then
 	timeout 60 sh -c 'until pg_isready -q; do sleep 0.2; done'
 fi
 
-. /src/test/checktrees.sh
-out=$(check_trees /src/test)
+out=$(admin -c "SELECT count(*) || ' trees, ' ||
+	count(*) FILTER (WHERE sha256(tree) <> digest) || ' that do not hash to their digest'
+	FROM sql_firewall.statements WHERE length(tree) > 0")
 case $out in
 [1-9]*' trees, 0 that do not hash to their digest') ok "$out" ;;
 *) not_ok 'stored trees hash to their digests' "$out" ;;

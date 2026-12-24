@@ -3,24 +3,24 @@
  * fwtree.h
  *		The stored form of a statement's tree, statements.tree.
  *
- * A tree is the encoding that is hashed, with its boundaries, kinds and notes:
+ * A tree is what is hashed: sha256(tree) is the statement's digest.
  *
- *	tree  := version item*
- *	item  := 0x80|tag				the encoder's own node tag
+ *	tree  := node
+ *	node  := 0x80|tag item* END		the encoder's own node tag; FW_NULL stands
+ *									alone, without items or END
+ *	item  := node
  *		   | 0x40|n					the number n, 0 to 63
  *		   | INT zigzag-varint		any other number
  *		   | NONE					no string
  *		   | STR varint bytes		a string that names nothing
  *		   | COLUMN varint bytes	a column's name
- *		   | NODE item* END
- *		   | PART item* END			hashed with its length in front
+ *		   | LIST item* END			a list of what is no node
+ *		   | PART item* END			one of several, sorted as their order
+ *									means nothing
  *		   | NAME+kind item* END	an object by its qualified name
- *		   | NOTE code				not hashed
  *
- * Stripped of the boundaries and notes it is what was hashed, so it can always
- * be checked against the digest of its row; see test/treestrip.c.  Stored
- * trees are kept for good: no number here or in FwTag or FwName may change,
- * and anything else that does needs a new FW_TREE_VERSION.
+ * No number here or in FwTag or FwName may change without a new
+ * FW_ENCODING_VERSION, which every row has: it changes the digests.
  *
  * An empty value says that the statement has no tree and is to get none.
  *
@@ -31,7 +31,6 @@
 #ifndef FWTREE_H
 #define FWTREE_H
 
-#define FW_TREE_VERSION		1
 /* a larger tree is not kept */
 #define FW_TREE_MAX			32768
 
@@ -39,18 +38,13 @@
 #define TR_NONE				2
 #define TR_STR				3
 #define TR_COLUMN			4
-#define TR_NODE				5
+#define TR_LIST				5
 #define TR_PART				6
 #define TR_END				7
-#define TR_NOTE				8
 #define TR_NAME				16	/* + FwName */
 #define TR_NAMES			8
 #define TR_SMALL			0x40
 #define TR_TAG				0x80
 
-/* after TR_NOTE: what only the catalogs said when the tree was made */
-#define NOTE_VOLATILE		2	/* the function */
-#define NOTE_STABLE			3
-#define NOTE_VIEW			4	/* the subquery is a view's */
 
 #endif							/* FWTREE_H */

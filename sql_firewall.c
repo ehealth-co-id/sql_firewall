@@ -113,7 +113,7 @@ typedef struct Record
 	struct CachedUses *cached;	/* where uses came from */
 } Record;
 
-/* see the trees made while planning, below */
+/* see the trees kept while planning, below */
 static void hand_over_tree(const FwKey *key);
 
 /*
@@ -1094,7 +1094,7 @@ is_active(void)
 }
 
 /*
- * Trees made while planning, until their statements are stored.  A statement
+ * Trees of statements being planned, until they are stored.  A statement
  * is planned before it is known whether it will be.
  */
 #define PENDING_TREES	16
@@ -1117,14 +1117,16 @@ static struct
 	uint64		generation;		/* of the rules; 0 if the slot is free */
 }			known_trees[KNOWN_TREES];
 
-/* Make the statement's tree, if it is to be stored and has none. */
+/*
+ * Keep a statement's tree for when it is stored, if it has none yet.  Called
+ * while it is fingerprinted.
+ */
 static void
-make_tree(const Query *query, const uint8 *digest)
+keep_tree(const uint8 *digest, const char *tree, int len)
 {
 	int			slot = digest[0] % KNOWN_TREES;
 	uint64		generation;
 	FwKey		key;
-	StringInfoData tree;
 
 	/* a standby saves nothing */
 	if (!fw_store_records_trees() || RecoveryInProgress())
@@ -1148,18 +1150,15 @@ make_tree(const Query *query, const uint8 *digest)
 		return;
 	}
 
-	initStringInfo(&tree);
-	fw_tree(query, &tree);
-	elog(DEBUG2, "sql_firewall made a tree of %d bytes", tree.len);
+	elog(DEBUG2, "sql_firewall keeps a tree of %d bytes", len);
 	slot = next_pending++ % PENDING_TREES;
 	if (pending_trees[slot].data)
 		pfree(pending_trees[slot].data);
 	memcpy(pending_trees[slot].digest, digest, FW_DIGEST_LEN);
-	pending_trees[slot].len = tree.len;
+	pending_trees[slot].len = len;
 	pending_trees[slot].data = MemoryContextAlloc(TopMemoryContext,
-												  Max(tree.len, 1));
-	memcpy(pending_trees[slot].data, tree.data, tree.len);
-	pfree(tree.data);
+												  Max(len, 1));
+	memcpy(pending_trees[slot].data, tree, len);
 }
 
 /* The statement is stored, or is about to be: its tree goes with it. */
@@ -1198,10 +1197,7 @@ fw_planner(Query *parse, const char *query_string, int cursorOptions,
 	/* before planning, which scribbles on the query */
 	if (is_active())
 		fingerprinted = fw_fingerprint_query(parse, digest, &risks, &functions,
-											 &split);
-	if (fingerprinted)
-		make_tree(parse, digest);
-
+											 &split, keep_tree);
 #if PG_VERSION_NUM >= 190000
 	if (prev_planner)
 		result = prev_planner(parse, query_string, cursorOptions, boundParams,

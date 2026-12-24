@@ -26,7 +26,7 @@ settle() {
 		[ "$(PGOPTIONS='-c sql_firewall.firewall=disabled' psql -X -q -At -d postgres "$@" -c "
 			WITH m AS (SELECT dbname, rolename, digest, status FROM sql_firewall.sql_firewall_statements),
 			     r AS (SELECT dbname, rolename, digest, status FROM sql_firewall.statements
-			           WHERE fingerprint_version = 2),
+			           WHERE fingerprint_version = 3),
 			     t AS (SELECT dbname, rolename, digest FROM r WHERE status = 'approved'),
 			     a AS (SELECT dbname, rolename, digest FROM m WHERE status = 'approved')
 			SELECT NOT EXISTS (SELECT FROM m WHERE status = 'learned')
@@ -1181,14 +1181,10 @@ out=$(sql -c 'ALTER ROLE strict SET sql_firewall.emergency_off = on')
 case $out in *'cannot be changed now'*) ok 'emergency_off: not per role' ;; *) not_ok 'emergency_off: not per role' "$out" ;; esac
 rm -f "$PGDATA/off.sql"
 
-# Stored trees, stripped, are what was hashed.
+# A stored tree is what was hashed.
 settle
-. "$(dirname "$0")/checktrees.sh"
-out=$(check_trees "$(dirname "$0")" 2>&1)
-case $out in
-[1-9]*' trees, 0 that do not hash to their digest') ok "stored trees: $out" ;;
-*) not_ok 'stored trees hash to their digests' "$out" ;;
-esac
+equals 'stored trees hash to their digests' \
+	"$(sql -c 'SELECT count(*) > 0, count(*) FILTER (WHERE sha256(tree) <> digest) FROM sql_firewall.statements WHERE length(tree) > 0')" 't|0'
 
 # A rules database that can't represent a name: the saver goes on.
 sql -c "CREATE DATABASE latinrules ENCODING 'LATIN1' TEMPLATE template0 LOCALE 'C'" -c 'CREATE TABLE "日" (a int)' >/dev/null

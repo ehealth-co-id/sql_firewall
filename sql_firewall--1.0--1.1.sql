@@ -17,3 +17,9 @@ CREATE TRIGGER updated
           NEW.status IN ('approved', 'refused'))
     EXECUTE FUNCTION sql_firewall.rules_changed();
 ALTER TABLE sql_firewall.statements ENABLE ALWAYS TRIGGER updated;
+
+-- 1.1 computes other digests, so what 1.0 learned is learned again.  Its
+-- approved and refused rows stay, ignored, for going back to 1.0.  What it only
+-- observed or blocked could never be approved again, but would still be listed.
+DELETE FROM sql_firewall.statements
+ WHERE fingerprint_version < 3 AND status IN ('observed', 'pending');

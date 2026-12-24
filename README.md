@@ -414,11 +414,22 @@ To write a check, see `sql_firewall_rules.h` and `rules/sql_firewall_rules.c`.
 
 ## Upgrade and uninstall
 
-**From 1.0:** install both packages, restart, then run
-`ALTER EXTENSION sql_firewall UPDATE` in the rules database. Until then
-everything works as before. From then on each statement gets its tree (see
-[DESIGN.md](docs/DESIGN.md#trees)) when it is next planned; a statement that
-never runs again gets none. The 1.0 library also works on the updated tables.
+**From 1.0, statements have to be learned again.** 1.1 computes other digests,
+so no rule of 1.0 matches, and nothing 1.0 refused is refused. Known tables,
+functions and columns stay. A role in `enforcing` would have everything blocked,
+so first set it to `learning` or `permissive`.
+
+Install both packages, restart, and run `ALTER EXTENSION sql_firewall UPDATE` in
+the rules database. Until then the new library learns and enforces, but stores
+no trees (see [DESIGN.md](docs/DESIGN.md#trees)). The update removes what 1.0
+only observed or blocked; its approved and refused rows stay, ignored, so that
+the 1.0 library still works on the tables. Refuse again what had been refused.
+Once you won't go back:
+
+```sql
+DELETE FROM sql_firewall.statements WHERE fingerprint_version < 3;
+DELETE FROM sql_firewall.parents WHERE fingerprint_version < 3;
+```
 
 **From any earlier build of sql_firewall**, rules cannot be carried over. Some
 earlier builds wrote their own WAL records, which only they can replay.
