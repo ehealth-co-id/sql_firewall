@@ -21,6 +21,7 @@ fingerprint is in [fingerprint-design.md](fingerprint-design.md).
 | `sql_firewall.c` | hooks, settings, and reporting and recording what was decided |
 | `decide.c` | whether a statement may run, by mode; no side effects |
 | `fingerprint.c` | canonical encoding of a query tree, and its SHA-256 |
+| `record.c`, `fwtree.h` | `fingerprint.c` compiled again, to record each statement's tree; its format |
 | `plancarry.c` | carries the digest on a `PlannedStmt` |
 | `normalize.c` | display text; drives the core scanner |
 | `store.c` | rules, statements and known objects in shared memory |
@@ -31,7 +32,7 @@ fingerprint is in [fingerprint-design.md](fingerprint-design.md).
 | `template.c` | templates and parents |
 | `worker.c` | the workers between the rule table and shared memory |
 | `deny.c` | function deny list |
-| `functions.c`, `sql_firewall--1.0.sql` | SQL interface |
+| `functions.c`, `sql_firewall--*.sql` | SQL interface |
 | `fingerprint_fields.txt`, `test/check_fields.pl` | fail the build on an unreviewed node field |
 
 ## Deciding about a statement
@@ -106,6 +107,28 @@ hooks                    read shared memory only
   be saved does not come back.
 - The workers' statements and the administration functions' own are not
   checked.
+
+### Trees
+
+A digest says whether a statement was seen, and nothing else: whatever is to be
+learned from a statement later needs the statement. So `statements.tree` keeps
+the walk that makes the digest, with its boundaries (`fwtree.h`). Stripped of
+them it is what was hashed, so a tree can always be checked against its row
+(`test/treestrip.c`). Nothing reads trees yet.
+
+- **No values.** Constants that the digest leaves out are not in it. A statement
+  that calls a sensitive function is hashed with its constants, so it gets an
+  empty tree, as does one whose tree is over 32 kB. NULL means not made yet.
+- **Made while planning**, only if the statement's row has none. So a statement
+  that never runs again never gets one. It then waits in the backend until the
+  statement is stored, and in a fixed 4 MB of shared memory until the saver
+  writes it. If that is full it is made again another time.
+- **The encoder is compiled twice**, so that the walk that every planned
+  statement takes pays nothing for recording.
+- **Notes** (volatile and stable functions, views) are not part of the digest,
+  and say only what was true when the tree was made. Nothing may allow a
+  statement by them.
+- **The format is stored**: tags and name kinds keep their numbers.
 
 ## Function deny list
 

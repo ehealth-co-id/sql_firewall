@@ -414,6 +414,12 @@ To write a check, see `sql_firewall_rules.h` and `rules/sql_firewall_rules.c`.
 
 ## Upgrade and uninstall
 
+**From 1.0:** install both packages, restart, then run
+`ALTER EXTENSION sql_firewall UPDATE` in the rules database. Until then
+everything works as before. From then on each statement gets its tree (see
+[DESIGN.md](docs/DESIGN.md#trees)) when it is next planned; a statement that
+never runs again gets none. The 1.0 library also works on the updated tables.
+
 **From any earlier build of sql_firewall**, rules cannot be carried over. Some
 earlier builds wrote their own WAL records, which only they can replay.
 

@@ -1,5 +1,10 @@
-Unreleased
+2026-12-24 Ibrohim Kholilul Islam
 
+	* Version 1.1
+	* Keep each statement's tree, the walk that makes its digest, in the new
+	  column statements.tree.  Needs ALTER EXTENSION UPDATE; the library works
+	  without it.
+	* Reduce the CPU cost of fingerprinting and learning.
 	* Move the risk checks to a rules module, sql_firewall_rules, which can be
 	  replaced without a restart.  It is a package of its own, which the main
 	  one needs.  Without it statements are marked unassessed.
