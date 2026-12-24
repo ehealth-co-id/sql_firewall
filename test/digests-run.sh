@@ -20,6 +20,8 @@ export PGOPTIONS='-c statement_timeout=20s -c lock_timeout=5s'
 cd /tmp/regress
 for f in $(sed -n 's/^test: //p' parallel_schedule); do
 	[ -f "sql/$f.sql" ] || continue
+	# a statement may have crashed the server, which takes a moment to recover
+	timeout 60 sh -c 'until pg_isready -q -d regression; do sleep 0.2; done'
 	PG_ABS_SRCDIR=/tmp/regress PG_ABS_BUILDDIR=/tmp PG_LIBDIR=/tmp PG_DLSUFFIX=.so \
 		timeout 120 psql -X -q -d regression -f "sql/$f.sql" >/dev/null 2>&1 || true
 done

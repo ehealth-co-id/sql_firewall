@@ -874,6 +874,21 @@ sql -U app -c 'SELECT a FROM wide WHERE b = 1' -c 'INSERT INTO wide (a, c) VALUE
 equals 'columns: read' "$(columns select)" '{a,b}'
 equals 'columns: inserted' "$(columns insert)" '{a,c}'
 equals 'columns: updated' "$(columns update)" '{d}'
+# A session that has learned a statement learns it again once it is forgotten.
+(echo 'SELECT a FROM wide WHERE b = 1;'; sleep 3; echo 'SELECT a FROM wide WHERE b = 1;'; sleep 1
+	off -c "DELETE FROM sql_firewall.objects WHERE name = 'public.wide' AND action = 'select'" >/dev/null
+	sleep 3; echo 'SELECT a FROM wide WHERE b = 1;'; sleep 1) | sql -U app >/dev/null
+equals 'columns: learned again by the same session' "$(columns select)" '{a,b}'
+# An open session follows a change to sql_firewall.sensitive_functions.
+sql -U app -c "SELECT a, lower('x') FROM wide" >/dev/null
+mode enforcing
+out=$( (echo "SELECT a, lower('y') FROM wide;"; sleep 1
+	echo "sql_firewall.sensitive_functions = 'lower'" >>"$PGDATA/mode.conf"; pg_ctl reload -s; sleep 1
+	echo "SELECT a, lower('z') FROM wide;") | sql -U app)
+case $out in
+*'1|y'*'Prohibited SQL statement'*) ok 'sensitive: an open session follows the setting' ;;
+*) not_ok 'sensitive: an open session follows the setting' "$out" ;;
+esac
 mode permissive
 sql -U app -c 'SELECT c FROM wide' -c 'DELETE FROM wide WHERE d = 9' >/dev/null
 equals 'columns: observed adds to a known table action' "$(columns select)" '{a,b,c,d}'

@@ -104,16 +104,33 @@ static void put_namespace(Walker *c, Oid nsp);
 
 /* ---------------- primitives ---------------- */
 
-static void
-put_tag(Walker *c, FwTag tag)
+/*
+ * Inline, as an encoding is mostly tags and numbers.  An encoding is bytes with
+ * a length, so unlike appendBinaryStringInfo() this ends it with no '\0'.
+ */
+static inline void
+put_bytes(Walker *c, const void *data, int len)
 {
-	appendStringInfoChar(c->out, (char) tag);
+	StringInfo	out = c->out;
+
+	if (unlikely(len >= out->maxlen - out->len))
+		enlargeStringInfo(out, len);
+	memcpy(out->data + out->len, data, len);
+	out->len += len;
 }
 
-static void
+static inline void
+put_tag(Walker *c, FwTag tag)
+{
+	char		byte = (char) tag;
+
+	put_bytes(c, &byte, 1);
+}
+
+static inline void
 put_int(Walker *c, int32 value)
 {
-	appendBinaryStringInfo(c->out, (char *) &value, sizeof(value));
+	put_bytes(c, &value, sizeof(value));
 }
 
 static void
@@ -123,7 +140,7 @@ put_str(Walker *c, const char *s)
 
 	put_int(c, s ? len : -1);
 	if (len > 0)
-		appendBinaryStringInfo(c->out, s, len);
+		put_bytes(c, s, len);
 }
 
 /* Encode a node on its own, for sorting and comparing. */
@@ -143,7 +160,7 @@ static void
 put_encoded(Walker *c, StringInfo encoded)
 {
 	put_int(c, encoded->len);
-	appendBinaryStringInfo(c->out, encoded->data, encoded->len);
+	put_bytes(c, encoded->data, encoded->len);
 }
 
 static int
@@ -159,14 +176,14 @@ compare_encoded(const void *a, const void *b)
 /* ---------------- what has been encoded before ---------------- */
 
 /*
- * Encoding a schema, type, function or operator reads the catalogs, and the
- * same ones come up every time a statement is planned.  Their bytes are kept
+ * Encoding a schema, type, function, operator or collation reads the catalogs,
+ * and the same ones come up every time a statement is planned.  Their bytes are kept
  * until any of those catalogs changes.
  */
 typedef enum FwName
 {
 	FW_NAME_NAMESPACE, FW_NAME_TYPE, FW_NAME_FUNCTION, FW_NAME_OPERATOR,
-	FW_NAME_RELATION
+	FW_NAME_RELATION, FW_NAME_COLLATION
 } FwName;
 
 typedef struct NameKey
@@ -192,11 +209,14 @@ static uint64 names_changes = 1;	/* counts what may have changed them */
 static uint64 names_cached_at = 0;
 /* pg_class changes far more often, so only relations are dropped then */
 static uint64 relation_changes = 1;
+static bool sensitive_stale = true; /* sensitive_names() has to parse again */
 
+/* sql_firewall.sensitive_functions is about to change. */
 void
 fw_forget_names(void)
 {
 	names_changes++;
+	sensitive_stale = true;
 }
 
 static void
@@ -226,6 +246,7 @@ reset_names(void)
 		CacheRegisterSyscacheCallback(TYPEOID, names_changed, (Datum) 0);
 		CacheRegisterSyscacheCallback(PROCOID, names_changed, (Datum) 0);
 		CacheRegisterSyscacheCallback(OPEROID, names_changed, (Datum) 0);
+		CacheRegisterSyscacheCallback(COLLOID, names_changed, (Datum) 0);
 		CacheRegisterSyscacheCallback(RELOID, names_changed, (Datum) 0);
 	}
 	else
@@ -249,17 +270,26 @@ put_cached(Walker *c, FwName kind, Oid oid,
 	bool		found;
 	int			start;
 
-	if (!names_cache || names_cached_at != names_changes ||
-		hash_get_num_entries(names_cache) >= FW_MAX_NAMES)
+	/* no object, which is written alike for every kind */
+	if (!OidIsValid(oid))
+	{
+		put_str(c, NULL);
+		return;
+	}
+
+	if (!names_cache || names_cached_at != names_changes)
 		reset_names();
 	entry = hash_search(names_cache, &key, HASH_FIND, NULL);
 	if (entry && (kind != FW_NAME_RELATION ||
 				  entry->relations == relation_changes))
 	{
-		appendBinaryStringInfo(c->out, entry->data, entry->len);
+		put_bytes(c, entry->data, entry->len);
 		c->sensitive |= entry->sensitive;
 		return;
 	}
+
+	if (hash_get_num_entries(names_cache) >= FW_MAX_NAMES)
+		reset_names();
 
 	/* no entry is held over encode(), which may empty the cache */
 	changes = names_changes;
@@ -489,7 +519,7 @@ put_operator(Walker *c, Oid opno)
 }
 
 static void
-put_collation(Walker *c, Oid collid)
+encode_collation(Walker *c, Oid collid)
 {
 	HeapTuple	tuple;
 	Form_pg_collation form;
@@ -509,6 +539,12 @@ put_collation(Walker *c, Oid collid)
 	put_str(c, NameStr(form->collname));
 	put_namespace(c, form->collnamespace);
 	ReleaseSysCache(tuple);
+}
+
+static void
+put_collation(Walker *c, Oid collid)
+{
+	put_cached(c, FW_NAME_COLLATION, collid, encode_collation);
 }
 
 static void
@@ -767,9 +803,16 @@ put_bool_expr(Walker *c, const BoolExpr *node)
 static void
 put_values(Walker *c, const List *rows)
 {
-	StringInfo *seen = palloc(list_length(rows) * sizeof(StringInfo) + 1);
+	StringInfo *seen;
 	int			n = 0;
 	ListCell   *lc;
+
+	if (rows == NIL)
+	{
+		put_int(c, 0);
+		return;
+	}
+	seen = palloc(list_length(rows) * sizeof(StringInfo));
 
 	foreach(lc, rows)
 	{
@@ -1880,15 +1923,15 @@ static const PutGroup put_groups[] = {
 static void
 put_node(Walker *c, const void *node)
 {
-	check_stack_depth();
-
 	if (c->unsupported)
 		return;
+	/* most fields of a query are empty */
 	if (node == NULL)
 	{
 		put_tag(c, FW_NULL);
 		return;
 	}
+	check_stack_depth();
 
 	switch (nodeTag(node))
 	{
@@ -1959,27 +2002,25 @@ put_node(Walker *c, const void *node)
 static List *
 sensitive_names(void)
 {
-	static char *parsed_from = NULL;
 	static char *buffer = NULL;
 	static List *names = NIL;
 	MemoryContext old;
 
-	if (parsed_from && strcmp(parsed_from, fw_sensitive_functions) == 0)
+	if (!sensitive_stale)
 		return names;
 
 	old = MemoryContextSwitchTo(TopMemoryContext);
-	if (parsed_from)
+	if (buffer)
 	{
-		pfree(parsed_from);
-		pfree(buffer);
 		list_free(names);
-		parsed_from = NULL;
 		names = NIL;
+		pfree(buffer);
+		buffer = NULL;
 	}
 	/* the check hook has already accepted the syntax */
 	buffer = pstrdup(fw_sensitive_functions);
 	(void) SplitIdentifierString(buffer, ',', &names);
-	parsed_from = pstrdup(fw_sensitive_functions);
+	sensitive_stale = false;
 	MemoryContextSwitchTo(old);
 
 	return names;
@@ -1988,12 +2029,13 @@ sensitive_names(void)
 /*
  * SHA-256 of an encoding, remembering recent ones: setting up the hash costs
  * more than walking a small query.  A hit needs the whole encoding to match.
+ * A join of a few tables takes several kB, as every column of a join is written.
  */
 static void
 digest_of(const char *data, int len, uint8 *digest)
 {
 #define CACHE_SLOTS		64
-#define CACHE_MAX_LEN	4096
+#define CACHE_MAX_LEN	16384	/* so at most 1 MB in all */
 	static struct
 	{
 		char	   *data;
@@ -2476,7 +2518,7 @@ fw_fingerprint_utility(const Node *stmt, const char *statement, uint8 *digest,
 	{
 		if (!done)
 			fw_put_tokens(c.out, statement);
-		fw_sha256(c.out->data, c.out->len, digest);
+		digest_of(c.out->data, c.out->len, digest);
 	}
 	*risks = c.risks;			/* of the query inside, if there is one */
 	scratch_end(scratch, old);

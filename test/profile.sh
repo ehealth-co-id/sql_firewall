@@ -1,7 +1,8 @@
 #!/bin/sh
-# Usage: test/profile.sh [PG_MAJOR]   (podman; OUT, MODE, LEARN, PROTOCOL, CLIENTS)
+# Usage: test/profile.sh [PG_MAJOR]   (podman; OUT, MODE, LEARN, PROTOCOL, CLIENTS, SCRIPT)
 #
-# CPU profile of the server's backends running pgbench -S.  For MODE it writes
+# CPU profile of the server's backends running pgbench -S, or SCRIPT, a pgbench
+# script in test/ such as profile-join.sql.  For MODE it writes
 # OUT/MODE.perf, which https://www.speedscope.app opens, and OUT/MODE.txt, the
 # share of samples in each function.  Only user space is sampled: time asleep,
 # waiting for a lock for example, does not show.
@@ -23,6 +24,7 @@ printf 'FROM sql_firewall_test:%s\nRUN apt-get update -q && apt-get install -y -
 	-v "$root":/src:ro -v "$out":/out \
 	-e MODE="${MODE:-permissive}" -e LEARN="${LEARN:-0}" \
 	-e PROTOCOL="${PROTOCOL:-prepared}" -e CLIENTS="${CLIENTS:-8}" \
+	-e SCRIPT="${SCRIPT:-}" \
 	sql_firewall_perf:"$major" sh -c '
 	mkdir /build && cp -r /src/*.c /src/*.h /src/*.sql /src/*.control /src/Makefile /src/rules /build &&
 	make -C /build -s with_llvm=no install >/dev/null &&

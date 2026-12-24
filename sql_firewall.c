@@ -111,6 +111,7 @@ typedef struct Record
 	FwSplit		split;
 	NameData	role;
 	List	   *uses;			/* of the statement, when learned or noted */
+	struct CachedUses *cached;	/* where uses came from */
 } Record;
 
 /*
@@ -118,7 +119,7 @@ typedef struct Record
  * statement without a rule, so they are kept.  A connected database can't be
  * renamed; a role can.
  */
-static const char *
+static const NameData *
 my_database_name(void)
 {
 	static NameData name;
@@ -136,7 +137,7 @@ my_database_name(void)
 		namestrcpy(&name, found);
 		known = true;
 	}
-	return NameStr(name);
+	return &name;
 }
 
 static Oid	named_role = InvalidOid;
@@ -199,12 +200,15 @@ static void
 make_key(FwKey *key, FwKind kind, const uint8 *digest)
 {
 	bool		shared = fw_rule_set[0] != '\0';
-	const char *dbname = shared ? fw_rule_set : my_database_name();
 
 	memset(key, 0, sizeof(*key));
-	namestrcpy(&key->dbname, dbname);
-	if (!shared)
+	if (shared)
+		namestrcpy(&key->dbname, fw_rule_set);
+	else
+	{
+		key->dbname = *my_database_name();
 		key->rolename = *my_role_name();
+	}
 	key->kind = kind;
 	memcpy(key->digest, digest, FW_DIGEST_LEN);
 }
@@ -418,6 +422,7 @@ typedef struct CachedUses
 	List	   *uses;
 	uint64		judged;			/* objects' generation of unknown, or 0 */
 	uint32		unknown;		/* FW_RISK_UNKNOWN_* of the uses */
+	uint64		learned;		/* objects' generation when all were known */
 } CachedUses;
 
 static HTAB *uses_cache = NULL;
@@ -499,13 +504,15 @@ collect_uses(Statement *statement, const FwKey *key)
 
 	if (statement->uses || !statement->plan)
 		return;
-	if (!uses_cache || hash_get_num_entries(uses_cache) >= 500 ||
+	if (!uses_cache ||
 		(uses_stale && hash_get_num_entries(uses_cache) > 0))
 		reset_uses_cache();
 
 	cached = hash_search(uses_cache, key, HASH_FIND, NULL);
 	if (!cached)
 	{
+		if (hash_get_num_entries(uses_cache) >= 500)
+			reset_uses_cache();
 		/* the lookups leave memory behind, so collect outside the cache */
 		old = MemoryContextSwitchTo(PortalContext ? PortalContext :
 									CurrentMemoryContext);
@@ -516,6 +523,7 @@ collect_uses(Statement *statement, const FwKey *key)
 		cached = hash_search(uses_cache, key, HASH_ENTER, NULL);
 		cached->uses = uses;
 		cached->judged = 0;
+		cached->learned = 0;
 	}
 	statement->uses = cached->uses;
 	statement->cached = cached;
@@ -631,7 +639,7 @@ unknown_checks(const FwKey *key, const Statement *statement)
 static void
 count_checks(const char *rolename, uint32 checks)
 {
-	fw_store_count_checks(my_database_name(), rolename, checks);
+	fw_store_count_checks(NameStr(*my_database_name()), rolename, checks);
 }
 
 /* Are all the tables of the statement enabled for templates? */
@@ -959,7 +967,10 @@ check_statement(FwKind kind, const uint8 *digest, uint32 risks,
 	if (fw_mode == FW_MODE_LEARNING || fw_log_decisions)
 		collect_uses(statement, &record->key);
 	if (fw_mode == FW_MODE_LEARNING)
+	{
 		record->uses = statement->uses;
+		record->cached = statement->cached;
+	}
 
 	check = fw_store_check(&record->key);
 	log_decision(check == FW_ALLOWED ? "allowed" :
@@ -983,6 +994,74 @@ check_statement(FwKind kind, const uint8 *digest, uint32 risks,
 		check_missed(check, kind, risks, statement, record);
 }
 
+/* The columns of a table action.  Returns false if there was no room. */
+static bool
+learn_columns(const FwObjectKey *key, const List *columns)
+{
+	bool		room = true;
+	ListCell   *lc;
+
+	foreach(lc, columns)
+	{
+		if (fw_store_learn_column(key, lfirst(lc)))
+			continue;
+		room = false;
+		if (fw_store_full_warning_due())
+			ereport(WARNING,
+					(errmsg("sql_firewall cannot know more than %d columns",
+							FW_MAX_COLUMNS)));
+	}
+	return room;
+}
+
+/* Everything a statement uses.  Returns false if there was no room. */
+static bool
+learn_uses(const Record *record)
+{
+	bool		room = true;
+	ListCell   *lc;
+
+	foreach(lc, record->uses)
+	{
+		const FwUse *use = lfirst(lc);
+		FwObjectKey key;
+
+		fw_object_key(&key, &record->key, use->action, use->name);
+		if (fw_store_learn_object(&key))
+		{
+			room &= learn_columns(&key, use->columns);
+			continue;
+		}
+		room = false;
+		if (fw_store_full_warning_due())
+			ereport(WARNING,
+					(errmsg("sql_firewall cannot know more than %d tables and functions",
+							FW_MAX_OBJECTS)));
+	}
+	return room;
+}
+
+/* Add columns to the tables already known. */
+static void
+observe_uses(const Record *record)
+{
+	ListCell   *lc;
+
+	foreach(lc, record->uses)
+	{
+		const FwUse *use = lfirst(lc);
+		FwObjectKey key;
+		bool		known;
+		bool		sealed;
+
+		fw_object_key(&key, &record->key, use->action, use->name);
+		fw_store_objects_known(&key, 1, &known, &sealed, NULL);
+		/* a sealed table action takes no more columns from traffic */
+		if (known && !sealed)
+			(void) learn_columns(&key, use->columns);
+	}
+}
+
 /*
  * Learning records the tables and functions a statement used, with the columns.
  * Statements observed in permissive mode only add columns to tables already
@@ -991,50 +1070,25 @@ check_statement(FwKind kind, const uint8 *digest, uint32 risks,
 static void
 learn_objects(const Record *record)
 {
-	bool		learning = fw_mode == FW_MODE_LEARNING;
-	bool		observed = (fw_mode == FW_MODE_PERMISSIVE ||
-							fw_mode == FW_MODE_GUARD) &&
-		record->query != NULL && record->status == FW_OBSERVED;
-	ListCell   *lc;
-
 	/* a standby can't write */
-	if (!(learning || observed) || record->uses == NIL || RecoveryInProgress())
+	if (record->uses == NIL || RecoveryInProgress())
 		return;
 
-	foreach(lc, record->uses)
+	if (fw_mode == FW_MODE_LEARNING)
 	{
-		const FwUse *use = lfirst(lc);
-		FwObjectKey key;
-		ListCell   *column;
-		bool		known;
-		bool		sealed;
+		CachedUses *cached = record->cached;
+		uint64		generation = fw_store_objects_generation();
 
-		fw_object_key(&key, &record->key, use->action, use->name);
-		if (learning)
-		{
-			if (!fw_store_learn_object(&key))
-			{
-				if (fw_store_full_warning_due())
-					ereport(WARNING,
-							(errmsg("sql_firewall cannot know more than %d tables and functions",
-									FW_MAX_OBJECTS)));
-				continue;
-			}
-		}
-		else
-		{
-			/* a sealed table action takes no more columns from traffic */
-			fw_store_objects_known(&key, 1, &known, &sealed, NULL);
-			if (!known || sealed)
-				continue;
-		}
-		foreach(column, use->columns)
-			if (!fw_store_learn_column(&key, lfirst(column)) &&
-				fw_store_full_warning_due())
-				ereport(WARNING,
-						(errmsg("sql_firewall cannot know more than %d columns",
-								FW_MAX_COLUMNS)));
+		/* learned already, and nothing has become known or unknown since */
+		if (cached && cached->learned == generation)
+			return;
+		/* learning anything changes the generation, so then it won't match */
+		if (learn_uses(record) && cached)
+			cached->learned = generation;
 	}
+	else if ((fw_mode == FW_MODE_PERMISSIVE || fw_mode == FW_MODE_GUARD) &&
+			 record->query != NULL && record->status == FW_OBSERVED)
+		observe_uses(record);
 }
 
 /* Runs after the statement got through; needs no catalog access. */
