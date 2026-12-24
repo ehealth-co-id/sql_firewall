@@ -314,7 +314,10 @@ reset_names(void)
 		CacheRegisterSyscacheCallback(RELOID, names_changed, (Datum) 0);
 	}
 	else
+	{
+		names_cache = NULL;		/* making a new one may fail */
 		MemoryContextReset(names_context);
+	}
 	info.hcxt = names_context;
 	names_cache = hash_create("sql_firewall names", 128, &info,
 							  HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
@@ -2286,6 +2289,7 @@ derived_add(const uint8 *digest, uint64 changes, uint32 risks,
 {
 	HASHCTL		info = {.keysize = FW_DIGEST_LEN, .entrysize = sizeof(Derived)};
 	Derived    *derived;
+	Oid		   *copy = NULL;
 	bool		found;
 	ListCell   *lc;
 
@@ -2306,6 +2310,10 @@ derived_add(const uint8 *digest, uint64 changes, uint32 risks,
 		derived_cache = hash_create("sql_firewall statements", 64, &info,
 									HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	}
+	/* may fail, so before an entry is changed */
+	if (functions != NIL)
+		copy = MemoryContextAlloc(derived_context,
+								  list_length(functions) * sizeof(Oid));
 	derived = hash_search(derived_cache, digest, HASH_ENTER, &found);
 	if (found && derived->functions)
 		pfree(derived->functions);
@@ -2313,9 +2321,7 @@ derived_add(const uint8 *digest, uint64 changes, uint32 risks,
 	derived->risks = risks;
 	derived->split = *split;
 	derived->nfunctions = 0;
-	derived->functions = list_length(functions) == 0 ? NULL :
-		MemoryContextAlloc(derived_context,
-						   list_length(functions) * sizeof(Oid));
+	derived->functions = copy;
 	foreach(lc, functions)
 		derived->functions[derived->nfunctions++] = lfirst_oid(lc);
 }

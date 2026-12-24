@@ -55,8 +55,8 @@ Section: database
 Priority: optional
 Homepage: https://github.com/ehealth-co-id/sql_firewall
 Description: rules of the SQL firewall for PostgreSQL $PG_MAJOR
- Risk checks and generalizers.  New connections use an updated version; the
- server need not be restarted.
+ Risk checks.  New connections use an updated version; the server need not be
+ restarted.
 CONTROL
 cat > /stage/DEBIAN/prerm <<'PRERM'
 #!/bin/sh

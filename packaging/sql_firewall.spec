@@ -22,8 +22,8 @@ Requires: postgresql%{pgmajor}-server
 Provides: %{name}-rules-abi = %{rulesabi}
 
 %description rules
-Risk checks and generalizers.  New connections use an updated version; the
-server need not be restarted.
+Risk checks.  New connections use an updated version; the server need not be
+restarted.
 
 %build
 make -C /build %{?_smp_mflags} PG_CONFIG=%{pgdir}/bin/pg_config CC="ccache gcc" with_llvm=no BUILD=%{pkgversion}

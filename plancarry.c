@@ -95,8 +95,7 @@ fw_plan_attach(PlannedStmt *pstmt, const uint8 *digest, uint32 risks,
 
 	/* one allocation: the digests take many items */
 	int			digest_words = FW_DIGEST_LEN / 4;
-	PlanInvalItem *items = palloc0((1 + split_words +
-									digest_words) *
+	PlanInvalItem *items = palloc0((1 + split_words + digest_words) *
 								   sizeof(PlanInvalItem));
 	PlanInvalItem *item = items;
 
@@ -132,24 +131,6 @@ fw_plan_attach(PlannedStmt *pstmt, const uint8 *digest, uint32 risks,
 	}
 #endif
 }
-
-#if PG_VERSION_NUM >= 190000
-static bool
-read_hex(const char *hex, uint8 *digest)
-{
-	if (strlen(hex) != FW_DIGEST_LEN * 2)
-		return false;
-	for (int i = 0; i < FW_DIGEST_LEN; i++)
-	{
-		unsigned int byte;
-
-		if (sscanf(hex + i * 2, "%2x", &byte) != 1)
-			return false;
-		digest[i] = byte;
-	}
-	return true;
-}
-#endif
 
 /*
  * Returns false if the plan carries no digest.  *risks is zero if it carries
@@ -191,7 +172,17 @@ fw_plan_fetch(const PlannedStmt *pstmt, uint8 *digest, uint32 *risks,
 		if (strcmp(item->defname, "sql_firewall") != 0)
 			continue;
 		hex = strVal(item->arg);
-		return read_hex(hex, digest);
+		if (strlen(hex) != FW_DIGEST_LEN * 2)
+			return false;
+		for (int i = 0; i < FW_DIGEST_LEN; i++)
+		{
+			unsigned int byte;
+
+			if (sscanf(hex + i * 2, "%2x", &byte) != 1)
+				return false;
+			digest[i] = byte;
+		}
+		return true;
 	}
 	return false;
 #else

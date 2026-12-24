@@ -806,17 +806,6 @@ report_missed(FwAct act, FwCheck check, FwKind kind, const FwKey *key,
 		fw_count_warning();
 }
 
-/* Report what lets, or would let, a statement without a rule through. */
-static void
-report_allowing(const char *reason, const Record *record, const char *text,
-				uint32 checks)
-{
-	note_recent(reason, FW_KIND_QUERY, &record->key, text, checks, false);
-	ereport(LOG,
-			(errmsg("sql_firewall: %s: %s", reason, fw_normalize(text)),
-			 errhidestmt(true)));
-}
-
 /* The log-only form of templates: what enforcing would let through. */
 static void
 report_template(const Record *record, const Statement *statement,
@@ -831,23 +820,10 @@ report_template(const Record *record, const Statement *statement,
 		reason = "a template would allow it, if its tables were enabled";
 	else
 		return;
-	report_allowing(reason, record, text, checks);
-}
-
-/*
- * May a parent or a template allow a statement without a rule when enforcing?
- * Otherwise *why says why no template does.
- */
-static bool
-allowed_without_rule(const Record *record, const Statement *statement,
-					 const char **why)
-{
-	*why = template_refusal(record, statement);
-	if (*why != NULL)
-		return false;
-	log_decision("allowed by template", FW_KIND_QUERY, record->key.digest,
-				 record->risks, statement);
-	return true;
+	note_recent(reason, FW_KIND_QUERY, &record->key, text, checks, false);
+	ereport(LOG,
+			(errmsg("sql_firewall: %s: %s", reason, fw_normalize(text)),
+			 errhidestmt(true)));
 }
 
 /* Decide about a statement that no rule allows, report it and record it. */
@@ -864,7 +840,13 @@ check_missed(FwCheck check, FwKind kind, uint32 risks, Statement *statement,
 	/* when enforcing, a parent or a template may still allow it */
 	if (fw_mode == FW_MODE_ENFORCING && check == FW_NO_RULE &&
 		kind == FW_KIND_QUERY)
-		templated = allowed_without_rule(record, statement, &why);
+	{
+		why = template_refusal(record, statement);
+		templated = why == NULL;
+		if (templated)
+			log_decision("allowed by template", kind, record->key.digest,
+						 risks, statement);
+	}
 	/* reported with the others, but it says nothing of the statement */
 	if (fw_mode == FW_MODE_GUARD)
 		checks |= guard_mask() & FW_RISK_UNRESOLVED;
@@ -1122,6 +1104,7 @@ keep_tree(const uint8 *digest, const char *tree, int len)
 	int			slot = digest[0] % KNOWN_TREES;
 	uint64		generation;
 	FwKey		key;
+	char	   *copy;
 
 	/* a standby saves nothing */
 	if (!fw_store_records_trees() || RecoveryInProgress())
@@ -1146,14 +1129,16 @@ keep_tree(const uint8 *digest, const char *tree, int len)
 	}
 
 	elog(DEBUG2, "sql_firewall keeps a tree of %d bytes", len);
-	slot = next_pending++ % PENDING_TREES;
+	/* may fail, so before a slot is changed */
+	copy = MemoryContextAlloc(TopMemoryContext, Max(len, 1));
+	memcpy(copy, tree, len);
+	slot = next_pending;
+	next_pending = (next_pending + 1) % PENDING_TREES;
 	if (pending_trees[slot].data)
 		pfree(pending_trees[slot].data);
 	memcpy(pending_trees[slot].digest, digest, FW_DIGEST_LEN);
 	pending_trees[slot].len = len;
-	pending_trees[slot].data = MemoryContextAlloc(TopMemoryContext,
-												  Max(len, 1));
-	memcpy(pending_trees[slot].data, tree, len);
+	pending_trees[slot].data = copy;
 }
 
 /* The statement is stored, or is about to be: its tree goes with it. */

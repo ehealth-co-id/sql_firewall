@@ -11,6 +11,8 @@
 	  one needs.  Without it statements are marked unassessed.
 	* A name in sql_firewall.guard_checks that no check has now makes guard
 	  block every statement without a rule; it was ignored.
+	* Keep a session's caches valid after an out-of-memory error.  Guard could
+	  miss that a statement calls an unknown function, or the server crash.
 
 2026-12-24 Ibrohim Kholilul Islam
 

@@ -10,12 +10,14 @@ include $(PGXS)
 
 # The rules module is a library of its own, installed by rename because
 # connections may open it at any time.
+# Installing waits for the build: with -j, two makes in that directory would
+# write the same object file, and one could link it while it is still empty.
 .PHONY: rules-all rules-swap rules-clean
 all: rules-all
 install: rules-swap
 clean: rules-clean
 rules-all: ; $(MAKE) -C rules all
-rules-swap: installdirs ; $(MAKE) -C rules swap
+rules-swap: rules-all installdirs ; $(MAKE) -C rules swap
 rules-clean: ; $(MAKE) -C rules clean
 
 # PostgreSQL 15 to 19 are supported.  C11, without PostgreSQL's C90-era

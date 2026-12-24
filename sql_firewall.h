@@ -55,11 +55,6 @@ typedef struct FwSplit
 	uint8		filters[FW_MAX_FILTERS][FW_DIGEST_LEN];	/* sorted */
 } FwSplit;
 
-/*
- * Digests of other statements whose approved rules may allow this one, from
- * the rules module.
- */
-
 typedef enum FwMode
 {
 	FW_MODE_DISABLED,
