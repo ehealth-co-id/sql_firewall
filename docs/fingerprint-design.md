@@ -36,7 +36,7 @@ is the bulk of the remaining work.
 
 ## Why the core query ID is not enough
 
-Measured with `prototype/run.sh` on 15 to 19:
+Measured with a prototype (in the git history, `docs/prototype/`) on 15 to 19:
 
 | Statements | Same core ID? | Effect |
 |---|---|---|

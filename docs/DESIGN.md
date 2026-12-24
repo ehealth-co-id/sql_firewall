@@ -160,7 +160,8 @@ run with it has finished yet.
 ## Proposed: object policy
 
 Tables, columns and schemas a user may never touch, even with a learned rule.
-None of it is in the extension. A prototype is in `prototype/policy/`; its 31
+None of it is in the extension. A prototype, in the git history under
+`docs/prototype/policy/`, had 31
 checks passed on 15 to 19, two of them recording known gaps.
 
 Objects get a tag and roles list the tags they are denied, both as security
