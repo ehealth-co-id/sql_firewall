@@ -1,5 +1,5 @@
 # sql_firewall extension
 comment = 'Block SQL that a role has not run before'
-default_version = '1.0'
+default_version = '1.1'
 module_pathname = '$libdir/sql_firewall'
 relocatable = true

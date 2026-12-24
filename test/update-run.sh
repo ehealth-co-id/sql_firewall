@@ -27,7 +27,15 @@ check "learning saves" "$($P -c "select count(*) from sql_firewall.statements wh
 check "no errors in the log" "$(grep -E 'ERROR|FATAL|PANIC' /tmp/log | grep -vc 'due to administrator command')" 0
 
 echo "# updated"
-$P -c "alter extension sql_firewall update"
+# a session that was open before the update stays and runs on
+tree="select coalesce((select (length(tree) > 0)::text from sql_firewall.statements where convert_from(query,'UTF8') like 'select a, b%'), 'no row')"
+printf '%s\n' 'select a, b from t where a = 3;' \
+	"\\! psql -qXAt -U postgres -c 'alter extension sql_firewall update'; sleep 2" \
+	'select a, b from t where a = 4;' >/tmp/open.sql
+check "old session runs on" "$(psql -qXAt -U app -d postgres -f /tmp/open.sql 2>&1)" ""
+sleep 3
+check "an old rule gets its tree" "$($P -c "$tree")" true
+check "only what ran gets one" "$($P -c "select count(*) from sql_firewall.statements where tree is not null")" 1
 check "version" "$($P -c "select extversion from pg_extension where extname='sql_firewall'")" \
 	"$(sed -n "s/^default_version *= *'\(.*\)'/\1/p" /src/sql_firewall.control)"
 sleep 2; mode enforcing

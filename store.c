@@ -26,6 +26,7 @@
 #include "utils/timestamp.h"
 
 #include "sql_firewall.h"
+#include "fwtree.h"
 
 typedef struct FwShared
 {
@@ -46,6 +47,8 @@ typedef struct FwShared
 	uint64		recorded;		/* entries ever put in recent[] */
 	pg_atomic_uint64 generation;	/* how often the rules were loaded */
 	pg_atomic_uint64 objects_generation;	/* changes to known objects */
+	pg_atomic_uint32 trees_ready;	/* the table has a column for them */
+	int			tree_chunks;	/* entries of fw_trees */
 	NameData	check_names[FW_MODULE_CHECKS];	/* of rules modules */
 	FwRecent	recent[FW_MAX_RECENT];
 } FwShared;
@@ -56,6 +59,29 @@ static HTAB *fw_objects = NULL;
 static HTAB *fw_columns = NULL;
 static HTAB *fw_seen = NULL;
 static HTAB *fw_counts = NULL;
+static HTAB *fw_trees = NULL;
+
+/*
+ * Trees wait here for the saver, in pieces, as most are small and a few large.
+ * The room is fixed: a tree that finds none is made again another time.
+ */
+#define TREE_CHUNK		1024
+#define TREE_CHUNKS		4096
+
+typedef struct TreeKey
+{
+	FwKey		key;
+	int32		chunk;
+} TreeKey;
+
+typedef struct TreeEntry
+{
+	TreeKey		key;			/* must be first */
+	int32		len;			/* of the whole tree */
+	char		data[TREE_CHUNK];
+} TreeEntry;
+
+#define TREE_PIECES(len)	Max(1, ((len) + TREE_CHUNK - 1) / TREE_CHUNK)
 
 /* and room for one entry per check for those that don't fit */
 #define COUNT_ENTRIES	(FW_MAX_COUNTS + 32)
@@ -117,6 +143,7 @@ fw_store_shmem_request(void)
 	RequestAddinShmemSpace(hash_estimate_size(FW_MAX_SEEN, seen_size()));
 	RequestAddinShmemSpace(hash_estimate_size(COUNT_ENTRIES,
 											  sizeof(CountEntry)));
+	RequestAddinShmemSpace(hash_estimate_size(TREE_CHUNKS, sizeof(TreeEntry)));
 	RequestNamedLWLockTranche("sql_firewall", 1);
 }
 
@@ -143,6 +170,7 @@ fw_store_shmem_startup(void)
 		pg_atomic_init_u64(&fw->errors, 0);
 		pg_atomic_init_u64(&fw->generation, 1);
 		pg_atomic_init_u64(&fw->objects_generation, 1);
+		pg_atomic_init_u32(&fw->trees_ready, 0);
 	}
 	fw_rules = ShmemInitHash("sql_firewall rules", table_size(),
 #if PG_VERSION_NUM < 190000
@@ -177,6 +205,13 @@ fw_store_shmem_startup(void)
 							  COUNT_ENTRIES,
 #endif
 							  &info, HASH_ELEM | HASH_BLOBS);
+	info.keysize = sizeof(TreeKey);
+	info.entrysize = sizeof(TreeEntry);
+	fw_trees = ShmemInitHash("sql_firewall trees", TREE_CHUNKS,
+#if PG_VERSION_NUM < 190000
+							 TREE_CHUNKS,
+#endif
+							 &info, HASH_ELEM | HASH_BLOBS);
 
 	LWLockRelease(AddinShmemInitLock);
 }
@@ -245,6 +280,7 @@ new_entry(const FwKey *key, FwStatus status, const char *query, int len,
 	entry->status = status;
 	entry->saved = false;
 	entry->seen = false;
+	entry->has_tree = seen && seen->has_tree;
 	pg_atomic_init_u64(&entry->calls, 0);
 	entry->checks = 0;
 	memset(&entry->split, 0, sizeof(entry->split));
@@ -562,6 +598,7 @@ fw_store_see(const FwKey *key, FwStatus status, const char *query,
 			seen = hash_search(fw_seen, key, HASH_ENTER, &found);
 			seen->status = status;
 			seen->saved = false;
+			seen->has_tree = false;
 			seen->day = day;
 			seen->nroles = 0;
 			seen->checks = checks;
@@ -812,6 +849,7 @@ fw_store_load(const FwRule *rules, uint64 count)
 		entry->checks = rule->checks;
 		entry->split = rule->split;
 		entry->day = rule->day;
+		entry->has_tree = rule->has_tree;
 	}
 
 	pg_atomic_fetch_add_u64(&fw->generation, 1);
@@ -1216,6 +1254,166 @@ void
 fw_store_synced(void)
 {
 	pg_atomic_write_u64(&fw->synced, (uint64) GetCurrentTimestamp());
+}
+
+/* ---------------- trees ---------------- */
+
+/* Set by the loader: before the extension is updated there is nowhere to go. */
+void
+fw_store_trees_ready(bool ready)
+{
+	pg_atomic_write_u32(&fw->trees_ready, ready);
+}
+
+bool
+fw_store_records_trees(void)
+{
+	return fw && pg_atomic_read_u32(&fw->trees_ready) != 0;
+}
+
+static void
+tree_key(TreeKey *chunk, const FwKey *key, int number)
+{
+	memset(chunk, 0, sizeof(*chunk));
+	chunk->key = *key;
+	chunk->chunk = number;
+}
+
+static TreeEntry *
+tree_find(const FwKey *key, int number)
+{
+	TreeKey		chunk;
+
+	tree_key(&chunk, key, number);
+	return hash_search(fw_trees, &chunk, HASH_FIND, NULL);
+}
+
+/* Is there neither a tree in the statement's row nor one on its way there? */
+bool
+fw_store_wants_tree(const FwKey *key)
+{
+	FwEntry    *entry;
+	FwSeen	   *seen;
+	bool		has = false;
+
+	LWLockAcquire(fw->lock, LW_SHARED);
+	if ((entry = hash_search(fw_rules, key, HASH_FIND, NULL)))
+		has = entry->has_tree;
+	else if ((seen = hash_search(fw_seen, key, HASH_FIND, NULL)))
+		has = seen->has_tree;
+	if (!has)
+		has = tree_find(key, 0) != NULL;
+	LWLockRelease(fw->lock);
+
+	return !has;
+}
+
+/* Queue a tree for its statement's row. */
+void
+fw_store_put_tree(const FwKey *key, const char *data, int len)
+{
+	int			pieces = TREE_PIECES(len);
+
+	Assert(len <= FW_TREE_MAX);
+	LWLockAcquire(fw->lock, LW_EXCLUSIVE);
+	if (!tree_find(key, 0) && fw->tree_chunks + pieces <= TREE_CHUNKS)
+		for (int i = 0; i < pieces; i++)
+		{
+			TreeKey		chunk;
+			TreeEntry  *entry;
+
+			tree_key(&chunk, key, i);
+			entry = hash_search(fw_trees, &chunk, HASH_ENTER, NULL);
+			entry->len = len;
+			memcpy(entry->data, data + i * TREE_CHUNK,
+				   Min(TREE_CHUNK, len - i * TREE_CHUNK));
+			fw->tree_chunks++;
+		}
+	LWLockRelease(fw->lock);
+}
+
+bool
+fw_store_has_unsaved_trees(void)
+{
+	bool		result;
+
+	LWLockAcquire(fw->lock, LW_SHARED);
+	result = fw->tree_chunks > 0;
+	LWLockRelease(fw->lock);
+
+	return result;
+}
+
+/* Copy up to limit trees whose statements have been saved. */
+int
+fw_store_unsaved_trees(FwTree *trees, int limit)
+{
+	HASH_SEQ_STATUS seq;
+	TreeEntry  *entry;
+	int			n = 0;
+
+	LWLockAcquire(fw->lock, LW_SHARED);
+	hash_seq_init(&seq, fw_trees);
+	while ((entry = hash_seq_search(&seq)) != NULL)
+	{
+		const FwKey *key = &entry->key.key;
+		FwEntry    *rule;
+		FwSeen	   *seen;
+		FwTree	   *tree = &trees[n];
+
+		if (entry->key.chunk != 0)
+			continue;
+		rule = hash_search(fw_rules, key, HASH_FIND, NULL);
+		seen = hash_search(fw_seen, key, HASH_FIND, NULL);
+		if ((rule && rule->status == FW_LEARNED && !rule->saved) ||
+			(seen && !seen->saved))
+			continue;
+		tree->key = *key;
+		tree->len = entry->len;
+		tree->data = palloc(Max(entry->len, 1));
+		for (int i = 0; i < TREE_PIECES(entry->len); i++)
+		{
+			TreeEntry  *piece = i == 0 ? entry : tree_find(key, i);
+
+			memcpy(tree->data + i * TREE_CHUNK, piece->data,
+				   Min(TREE_CHUNK, entry->len - i * TREE_CHUNK));
+		}
+		if (++n == limit)
+		{
+			hash_seq_term(&seq);
+			break;
+		}
+	}
+	LWLockRelease(fw->lock);
+
+	return n;
+}
+
+/* The trees have been committed to the table. */
+void
+fw_store_saved_trees(const FwTree *trees, int count)
+{
+	LWLockAcquire(fw->lock, LW_EXCLUSIVE);
+	for (int i = 0; i < count; i++)
+	{
+		const FwKey *key = &trees[i].key;
+		FwEntry    *rule = hash_search(fw_rules, key, HASH_FIND, NULL);
+		FwSeen	   *seen = hash_search(fw_seen, key, HASH_FIND, NULL);
+
+		if (rule)
+			rule->has_tree = true;
+		if (seen)
+			seen->has_tree = true;
+		for (int c = 0; c < TREE_PIECES(trees[i].len); c++)
+		{
+			TreeKey		chunk;
+
+			tree_key(&chunk, key, c);
+			if (hash_search(fw_trees, &chunk, HASH_REMOVE, NULL))
+				fw->tree_chunks--;
+		}
+	}
+	LWLockRelease(fw->lock);
 }
 
 /* ---------------- counts per check ---------------- */

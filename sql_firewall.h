@@ -130,6 +130,7 @@ typedef struct FwEntry
 	FwStatus	status;
 	bool		saved;			/* learned, and already inserted */
 	bool		seen;			/* used by fw_store_load() */
+	bool		has_tree;		/* its row has one, which may be empty */
 	pg_atomic_uint64 calls;
 	uint32		checks;			/* FW_RISK_*, of a learned rule */
 	FwSplit		split;			/* of a learned or loaded rule */
@@ -148,6 +149,7 @@ typedef struct FwSeen
 	FwKey		key;			/* must be first */
 	FwStatus	status;
 	bool		saved;			/* the table has what is here */
+	bool		has_tree;		/* its row has one, which may be empty */
 	uint32		checks;			/* FW_RISK_* */
 	int32		day;			/* last seen, days in UTC */
 	int			nroles;
@@ -181,6 +183,7 @@ typedef struct FwRule
 {
 	FwKey		key;
 	bool		refused;
+	bool		has_tree;		/* of a loaded one */
 	uint32		checks;			/* to be saved; of a loaded one, if flagged */
 	FwSplit		split;
 	int32		day;
@@ -188,6 +191,14 @@ typedef struct FwRule
 	const char *query;
 	int			query_len;
 } FwRule;
+
+/* A tree waiting to be saved to its statement's row */
+typedef struct FwTree
+{
+	FwKey		key;
+	int			len;			/* 0 if the statement is to get none */
+	char	   *data;
+} FwTree;
 
 /* What a statement does with a table or function */
 typedef enum FwAction
@@ -372,10 +383,17 @@ extern int	fw_store_unsaved(FwRule *rules, int limit);
 extern void fw_store_saved(const FwRule *rules, int count);
 extern uint32 fw_store_load(const FwRule *rules, uint64 count);
 extern void fw_store_synced(void);
+extern uint64 fw_store_generation(void);
+extern void fw_store_trees_ready(bool ready);
+extern bool fw_store_records_trees(void);
+extern bool fw_store_wants_tree(const FwKey *key);
+extern void fw_store_put_tree(const FwKey *key, const char *data, int len);
+extern bool fw_store_has_unsaved_trees(void);
+extern int	fw_store_unsaved_trees(FwTree *trees, int limit);
+extern void fw_store_saved_trees(const FwTree *trees, int count);
 extern void fw_store_note_recent(const FwRecent *recent);
 extern int	fw_store_members(const FwKey *owner, const uint8 *base,
 							 FwMember *members, int limit, bool *refused);
-extern uint64 fw_store_generation(void);
 extern uint64 fw_store_objects_generation(void);
 extern int	fw_store_recent(FwRecent *recent);
 extern void fw_store_stats(FwStats *stats);
@@ -431,6 +449,10 @@ extern bool fw_fingerprint_utility(const Node *stmt, const char *statement,
 								   uint8 *digest, uint32 *risks);
 extern void fw_sha256(const char *data, int len, uint8 *digest);
 extern void fw_forget_names(void);
+
+/* record.c, a second copy of fingerprint.c */
+extern void fw_tree(const Query *query, StringInfo tree);
+extern void record_forget_names(void);
 
 /* facts.c */
 extern List *fw_collect_uses(const PlannedStmt *pstmt, const List *functions);

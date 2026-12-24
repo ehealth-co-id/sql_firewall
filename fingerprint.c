@@ -47,6 +47,8 @@
 #include "utils/varlena.h"
 
 #include "sql_firewall.h"
+#include "sql_firewall_rules.h"
+#include "fwtree.h"
 
 /*
  * Our node tags.  PostgreSQL's NodeTag and enum numbers move between versions,
@@ -90,6 +92,7 @@ typedef enum FwTag
 typedef struct Walker
 {
 	StringInfo	out;
+	StringInfo	tree;			/* the same with its boundaries, or NULL */
 	List	   *queries;		/* enclosing Query nodes, innermost first */
 	List	   *sensitive_names;
 	bool		pin_all;		/* encode every literal with its value */
@@ -99,6 +102,11 @@ typedef struct Walker
 } Walker;
 
 static void put_node(Walker *c, const void *node);
+static void put_any_node(Walker *c, const void *node);
+static List *sensitive_names(void);
+static MemoryContext scratch_begin(MemoryContext *old);
+static void scratch_end(MemoryContext scratch, MemoryContext old);
+static StringInfo output_buffer(void);
 static void put_type(Walker *c, Oid typid);
 static void put_namespace(Walker *c, Oid nsp);
 
@@ -119,48 +127,141 @@ put_bytes(Walker *c, const void *data, int len)
 	out->len += len;
 }
 
+/* ---- the tree: see fwtree.h ---- */
+
+/*
+ * This file is compiled twice: as it is, and by record.c to make trees.  So the
+ * walk that every planned statement takes has no trace of recording in it.
+ */
+#ifdef FWTREE_RECORD
+#define RECORDING(c)	((c)->tree != NULL)
+#else
+#define RECORDING(c)	false
+#endif
+
+static inline void
+tree_op(Walker *c, int op)
+{
+	if (RECORDING(c))
+		appendStringInfoCharMacro(c->tree, (char) op);
+}
+
+static inline void
+tree_varint(Walker *c, uint32 value)
+{
+	for (; value >= 0x80; value >>= 7)
+		appendStringInfoCharMacro(c->tree, (char) (value | 0x80));
+	appendStringInfoCharMacro(c->tree, (char) value);
+}
+
+static inline void
+tree_note(Walker *c, int note)
+{
+	tree_op(c, TR_NOTE);
+	tree_op(c, note);
+}
+
+static inline void
+tree_int(Walker *c, int32 value)
+{
+	if (value >= 0 && value < TR_SMALL)
+		tree_op(c, TR_SMALL | value);
+	else
+	{
+		tree_op(c, TR_INT);
+		tree_varint(c, ((uint32) value << 1) ^ (uint32) (value >> 31));
+	}
+}
+
+/* ---- both ---- */
+
 static inline void
 put_tag(Walker *c, FwTag tag)
 {
 	char		byte = (char) tag;
 
 	put_bytes(c, &byte, 1);
+	if (RECORDING(c))
+		tree_op(c, TR_TAG | tag);
 }
 
 static inline void
 put_int(Walker *c, int32 value)
 {
 	put_bytes(c, &value, sizeof(value));
+	if (RECORDING(c))
+		tree_int(c, value);
+}
+
+static void
+put_string(Walker *c, const char *s, int op)
+{
+	int32		len = s ? strlen(s) : -1;
+
+	put_bytes(c, &len, sizeof(len));
+	if (len > 0)
+		put_bytes(c, s, len);
+	if (!RECORDING(c))
+		return;
+	tree_op(c, s ? op : TR_NONE);
+	if (s)
+	{
+		tree_varint(c, len);
+		appendBinaryStringInfo(c->tree, s, len);
+	}
 }
 
 static void
 put_str(Walker *c, const char *s)
 {
-	int			len = s ? strlen(s) : 0;
-
-	put_int(c, s ? len : -1);
-	if (len > 0)
-		put_bytes(c, s, len);
+	put_string(c, s, TR_STR);
 }
 
-/* Encode a node on its own, for sorting and comparing. */
+static void
+put_column(Walker *c, const char *name)
+{
+	put_string(c, name, TR_COLUMN);
+}
+
+/* A node encoded on its own, for sorting and comparing. */
+typedef struct EncodedData
+{
+	StringInfoData bytes;		/* must be first: what is compared */
+	StringInfo	tree;
+} EncodedData;
+
 static StringInfo
 encode_apart(Walker *c, const void *node)
 {
 	StringInfo	saved = c->out;
-	StringInfo	result = makeStringInfo();
+	StringInfo	saved_tree = c->tree;
+	EncodedData *result = palloc(sizeof(EncodedData));
 
-	c->out = result;
+	initStringInfo(&result->bytes);
+	c->out = &result->bytes;
+	if (RECORDING(c))
+		c->tree = makeStringInfo();
+	result->tree = c->tree;
 	put_node(c, node);
 	c->out = saved;
-	return result;
+	c->tree = saved_tree;
+	return &result->bytes;
 }
 
 static void
 put_encoded(Walker *c, StringInfo encoded)
 {
-	put_int(c, encoded->len);
-	put_bytes(c, encoded->data, encoded->len);
+	StringInfo	tree = ((EncodedData *) encoded)->tree;
+	int32		len = encoded->len;
+
+	put_bytes(c, &len, sizeof(len));
+	put_bytes(c, encoded->data, len);
+	if (RECORDING(c))
+	{
+		tree_op(c, TR_PART);
+		appendBinaryStringInfo(c->tree, tree->data, tree->len);
+		tree_op(c, TR_END);
+	}
 }
 
 static int
@@ -182,9 +283,14 @@ compare_encoded(const void *a, const void *b)
  */
 typedef enum FwName
 {
-	FW_NAME_NAMESPACE, FW_NAME_TYPE, FW_NAME_FUNCTION, FW_NAME_OPERATOR,
-	FW_NAME_RELATION, FW_NAME_COLLATION
+	/* stored in trees: see fwtree.h */
+	FW_NAME_NAMESPACE = 0, FW_NAME_TYPE = 1, FW_NAME_FUNCTION = 2,
+	FW_NAME_OPERATOR = 3, FW_NAME_RELATION = 4, FW_NAME_COLLATION = 5
 } FwName;
+
+/* a tree has a byte for each of these */
+StaticAssertDecl(FW_COLLAPSED_CAST < TR_TAG, "too many tags for a tree");
+StaticAssertDecl(FW_NAME_COLLATION < TR_NAMES, "too many names for a tree");
 
 typedef struct NameKey
 {
@@ -217,6 +323,10 @@ fw_forget_names(void)
 {
 	names_changes++;
 	sensitive_stale = true;
+#ifndef FWTREE_RECORD
+	/* the copy in record.c has a list of its own */
+	record_forget_names();
+#endif
 }
 
 static void
@@ -274,6 +384,15 @@ put_cached(Walker *c, FwName kind, Oid oid,
 	if (!OidIsValid(oid))
 	{
 		put_str(c, NULL);
+		return;
+	}
+
+	/* the cache holds no trees, which are made only now and then */
+	if (RECORDING(c))
+	{
+		tree_op(c, TR_NAME + kind);
+		encode(c, oid);
+		tree_op(c, TR_END);
 		return;
 	}
 
@@ -474,6 +593,9 @@ encode_function(Walker *c, Oid funcid)
 		if (strcmp(NameStr(form->proname), (char *) lfirst(lc)) == 0)
 			c->sensitive = true;
 	}
+	if (form->provolatile != PROVOLATILE_IMMUTABLE)
+		tree_note(c, form->provolatile == PROVOLATILE_VOLATILE ?
+				  NOTE_VOLATILE : NOTE_STABLE);
 	ReleaseSysCache(tuple);
 }
 
@@ -575,9 +697,11 @@ put_types(Walker *c, const List *oids)
 {
 	ListCell   *lc;
 
+	tree_op(c, TR_NODE);
 	put_int(c, list_length(oids));
 	foreach(lc, oids)
 		put_type(c, lfirst_oid(lc));
+	tree_op(c, TR_END);
 }
 
 static void
@@ -585,9 +709,11 @@ put_collations(Walker *c, const List *oids)
 {
 	ListCell   *lc;
 
+	tree_op(c, TR_NODE);
 	put_int(c, list_length(oids));
 	foreach(lc, oids)
 		put_collation(c, lfirst_oid(lc));
+	tree_op(c, TR_END);
 }
 
 /* A field of a composite value, by name where the type is known. */
@@ -598,7 +724,7 @@ put_field(Walker *c, Oid typid, int fieldnum)
 	char	   *name = OidIsValid(relid) && fieldnum > 0 ?
 		get_attname(relid, fieldnum, true) : NULL;
 
-	put_str(c, name);
+	put_column(c, name);
 	if (!name)
 		put_int(c, fieldnum);
 }
@@ -765,14 +891,19 @@ put_collapsed_array(Walker *c, const Node *node)
 
 		if (!OidIsValid(result) || result == BOOLOID || is_reg_type(result))
 			return false;
+		tree_op(c, TR_NODE);
 		put_tag(c, FW_COLLAPSED_CAST);
 		put_node(c, conversion);
 	}
 	else
+	{
+		tree_op(c, TR_NODE);
 		put_tag(c, FW_COLLAPSED);
+	}
 	put_type(c, array->array_typeid);
 	put_collation(c, array->array_collid);
 	put_encoded(c, first);
+	tree_op(c, TR_END);
 	return true;
 }
 
@@ -807,9 +938,11 @@ put_values(Walker *c, const List *rows)
 	int			n = 0;
 	ListCell   *lc;
 
+	tree_op(c, TR_NODE);
 	if (rows == NIL)
 	{
 		put_int(c, 0);
+		tree_op(c, TR_END);
 		return;
 	}
 	seen = palloc(list_length(rows) * sizeof(StringInfo));
@@ -830,6 +963,7 @@ put_values(Walker *c, const List *rows)
 	put_int(c, n);
 	for (int i = 0; i < n; i++)
 		put_encoded(c, seen[i]);
+	tree_op(c, TR_END);
 }
 
 /* ---------------- queries ---------------- */
@@ -883,21 +1017,25 @@ put_target_list(Walker *c, const List *list, Oid target)
 	if (OidIsValid(target))
 		qsort(entries, n, sizeof(Written), compare_written);
 
+	tree_op(c, TR_NODE);
 	put_tag(c, FW_LIST);
 	put_int(c, n);
 	for (int i = 0; i < n; i++)
 	{
 		const TargetEntry *tle = entries[i].tle;
 
+		tree_op(c, TR_NODE);
 		put_tag(c, FW_TARGETENTRY);
 		put_node(c, tle->expr);
 		if (!OidIsValid(target))
 			put_int(c, tle->resno);
 		else if (!tle->resjunk)
-			put_str(c, entries[i].column);
+			put_column(c, entries[i].column);
 		put_int(c, tle->ressortgroupref);
 		put_int(c, tle->resjunk);
+		tree_op(c, TR_END);
 	}
+	tree_op(c, TR_END);
 }
 
 /* The relation whose columns INSERT and UPDATE target lists refer to. */
@@ -1007,6 +1145,8 @@ put_range_table_entry(Walker *c, const RangeTblEntry *n)
 	put_int(c, n->relkind);
 	put_node(c, n->tablesample);
 	put_node(c, n->subquery);
+	if (n->rtekind == RTE_SUBQUERY && RECORDING(c) && fw_is_view(n))
+		tree_note(c, NOTE_VIEW);
 	put_int(c, n->security_barrier);
 	put_int(c, n->jointype);
 	put_int(c, n->joinmergedcols);
@@ -1067,7 +1207,7 @@ put_var(Walker *c, const Var *n)
 												  n->varattno - 1));
 
 		IncrementVarSublevelsUp(grouped, n->varlevelsup, 0);
-		put_node(c, grouped);
+		put_any_node(c, grouped);	/* the caller has opened a node */
 		return;
 	}
 #endif
@@ -1082,7 +1222,7 @@ put_var(Walker *c, const Var *n)
 #endif
 	put_int(c, n->varno);
 	put_int(c, n->varlevelsup);
-	put_str(c, name);
+	put_column(c, name);
 	if (!name)
 		put_int(c, n->varattno);
 	put_type(c, n->vartype);
@@ -1621,7 +1761,7 @@ put_jointree_node(Walker *c, const void *node)
 							n->commandType == CMD_UPDATE ? target : InvalidOid);
 			put_int(c, list_length(n->updateColnos));
 			foreach(lc, n->updateColnos)
-				put_str(c, get_attname(target, lfirst_int(lc), true));
+				put_column(c, get_attname(target, lfirst_int(lc), true));
 			END_CASE
 
 		default:
@@ -1921,7 +2061,7 @@ static const PutGroup put_groups[] = {
 };
 
 static void
-put_node(Walker *c, const void *node)
+put_any_node(Walker *c, const void *node)
 {
 	if (c->unsupported)
 		return;
@@ -1994,6 +2134,46 @@ put_node(Walker *c, const void *node)
 			break;
 	}
 }
+
+static void
+put_node(Walker *c, const void *node)
+{
+	if (node && RECORDING(c))
+	{
+		tree_op(c, TR_NODE);
+		put_any_node(c, node);
+		tree_op(c, TR_END);
+	}
+	else
+		put_any_node(c, node);
+}
+
+#ifdef FWTREE_RECORD
+/*
+ * The statement as a tree, appended to *tree.  Nothing is appended if it can't
+ * be told from others, or calls something sensitive, whose constants are matched
+ * and must not be kept, or if the tree is larger than FW_TREE_MAX.
+ */
+void
+fw_tree(const Query *query, StringInfo tree)
+{
+	Walker		c = {0};
+	MemoryContext old;
+	StringInfoData made;
+	MemoryContext scratch = scratch_begin(&old);
+
+	c.sensitive_names = sensitive_names();
+	c.out = output_buffer();
+	initStringInfo(&made);
+	appendStringInfoChar(&made, FW_TREE_VERSION);
+	c.tree = &made;
+	put_node(&c, query);
+	MemoryContextSwitchTo(old);
+	if (!c.unsupported && !c.sensitive && made.len <= FW_TREE_MAX)
+		appendBinaryStringInfo(tree, made.data, made.len);
+	scratch_end(scratch, old);
+}
+#endif
 
 /*
  * sql_firewall.sensitive_functions as a list, parsed again only when the

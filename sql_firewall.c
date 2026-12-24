@@ -113,6 +113,9 @@ typedef struct Record
 	struct CachedUses *cached;	/* where uses came from */
 } Record;
 
+/* see the trees made while planning, below */
+static void hand_over_tree(const FwKey *key);
+
 /*
  * The database's and the role's names are asked for several times for every
  * statement without a rule, so they are kept.  A connected database can't be
@@ -534,6 +537,7 @@ see(const Record *record, FwStatus status)
 {
 	char		uses[FW_USES_LEN];
 	int			len = 0;
+	bool		is_new;
 	ListCell   *lc;
 
 	foreach(lc, record->uses)
@@ -551,10 +555,11 @@ see(const Record *record, FwStatus status)
 		}
 		len += sprintf(uses + len, "%s %s", action, use->name) + 1;
 	}
-	if (fw_store_see(&record->key, status, record->query,
-					 GetDatabaseEncoding(), record->risks, uses, len,
-					 &record->role, &record->split) &&
-		status == FW_PENDING && fw_mode == FW_MODE_LEARNING)
+	is_new = fw_store_see(&record->key, status, record->query,
+						  GetDatabaseEncoding(), record->risks, uses, len,
+						  &record->role, &record->split);
+	hand_over_tree(&record->key);
+	if (is_new && status == FW_PENDING && fw_mode == FW_MODE_LEARNING)
 		ereport(LOG,
 				(errmsg("sql_firewall does not learn DDL into a rule set; it waits for approval: %s",
 						record->query),
@@ -936,6 +941,9 @@ check_statement(FwKind kind, const uint8 *digest, uint32 risks,
 				 check == FW_IS_REFUSED ? "refused" : "no rule", kind,
 				 digest, risks, statement);
 
+	/* it has a row, which may have no tree yet */
+	if (check == FW_ALLOWED || check == FW_IS_REFUSED)
+		hand_over_tree(&record->key);
 	if (check == FW_ALLOWED)
 		return;
 	/* learning blocks nothing, but learns nothing of a refused statement */
@@ -1063,10 +1071,11 @@ remember(const Record *record)
 		see(record, FW_OBSERVED);
 	else if (record->status != FW_LEARNED)
 		see(record, record->status);
-	else if (!fw_store_learn(&record->key, record->query,
-							 GetDatabaseEncoding(), record->risks,
-							 &record->split) &&
-			 fw_store_full_warning_due())
+	else if (fw_store_learn(&record->key, record->query,
+							GetDatabaseEncoding(), record->risks,
+							&record->split))
+		hand_over_tree(&record->key);
+	else if (fw_store_full_warning_due())
 		ereport(WARNING,
 				(errmsg("sql_firewall cannot learn more than %d rules",
 						fw_max_rules),
@@ -1082,6 +1091,92 @@ is_active(void)
 	return fw_mode != FW_MODE_DISABLED && !fw_emergency_off &&
 		!IsBinaryUpgrade && !creating_extension && !fw_internal &&
 		!IsParallelWorker();
+}
+
+/*
+ * Trees made while planning, until their statements are stored.  A statement
+ * is planned before it is known whether it will be.
+ */
+#define PENDING_TREES	16
+
+static struct
+{
+	uint8		digest[FW_DIGEST_LEN];
+	char	   *data;			/* NULL if the slot is free */
+	int			len;
+}			pending_trees[PENDING_TREES];
+static int	next_pending = 0;
+
+/* Statements known to have their tree, which spares looking again. */
+#define KNOWN_TREES		64
+
+static struct
+{
+	uint8		digest[FW_DIGEST_LEN];
+	Oid			userid;
+	uint64		generation;		/* of the rules; 0 if the slot is free */
+}			known_trees[KNOWN_TREES];
+
+/* Make the statement's tree, if it is to be stored and has none. */
+static void
+make_tree(const Query *query, const uint8 *digest)
+{
+	int			slot = digest[0] % KNOWN_TREES;
+	uint64		generation;
+	FwKey		key;
+	StringInfoData tree;
+
+	/* a standby saves nothing */
+	if (!fw_store_records_trees() || RecoveryInProgress())
+		return;
+	generation = fw_store_generation();
+	if (known_trees[slot].generation == generation &&
+		known_trees[slot].userid == GetUserId() &&
+		memcmp(known_trees[slot].digest, digest, FW_DIGEST_LEN) == 0)
+		return;
+	for (int i = 0; i < PENDING_TREES; i++)
+		if (pending_trees[i].data &&
+			memcmp(pending_trees[i].digest, digest, FW_DIGEST_LEN) == 0)
+			return;
+
+	make_key(&key, FW_KIND_QUERY, digest);
+	if (!fw_store_wants_tree(&key))
+	{
+		memcpy(known_trees[slot].digest, digest, FW_DIGEST_LEN);
+		known_trees[slot].userid = GetUserId();
+		known_trees[slot].generation = generation;
+		return;
+	}
+
+	initStringInfo(&tree);
+	fw_tree(query, &tree);
+	elog(DEBUG2, "sql_firewall made a tree of %d bytes", tree.len);
+	slot = next_pending++ % PENDING_TREES;
+	if (pending_trees[slot].data)
+		pfree(pending_trees[slot].data);
+	memcpy(pending_trees[slot].digest, digest, FW_DIGEST_LEN);
+	pending_trees[slot].len = tree.len;
+	pending_trees[slot].data = MemoryContextAlloc(TopMemoryContext,
+												  Max(tree.len, 1));
+	memcpy(pending_trees[slot].data, tree.data, tree.len);
+	pfree(tree.data);
+}
+
+/* The statement is stored, or is about to be: its tree goes with it. */
+static void
+hand_over_tree(const FwKey *key)
+{
+	if (key->kind != FW_KIND_QUERY)
+		return;
+	for (int i = 0; i < PENDING_TREES; i++)
+		if (pending_trees[i].data &&
+			memcmp(pending_trees[i].digest, key->digest, FW_DIGEST_LEN) == 0)
+		{
+			fw_store_put_tree(key, pending_trees[i].data,
+							  pending_trees[i].len);
+			pfree(pending_trees[i].data);
+			pending_trees[i].data = NULL;
+		}
 }
 
 static PlannedStmt *
@@ -1104,6 +1199,9 @@ fw_planner(Query *parse, const char *query_string, int cursorOptions,
 	if (is_active())
 		fingerprinted = fw_fingerprint_query(parse, digest, &risks, &functions,
 											 &split);
+	if (fingerprinted)
+		make_tree(parse, digest);
+
 #if PG_VERSION_NUM >= 190000
 	if (prev_planner)
 		result = prev_planner(parse, query_string, cursorOptions, boundParams,

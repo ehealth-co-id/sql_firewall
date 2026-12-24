@@ -275,6 +275,8 @@ load(void)
 	uint64		count;
 	uint64		usable = 0;
 	int64		skipped;
+	bool		trees;
+	StringInfoData sql;
 	uint32		dropped;
 
 	if (SPI_execute_with_args("SELECT count(*) FROM sql_firewall.statements "
@@ -284,15 +286,22 @@ load(void)
 		elog(ERROR, "sql_firewall could not read the rules");
 	skipped = DatumGetInt64(column(0, 1));
 
+	/* the column comes with version 1.1 of the extension */
+	trees = get_attnum(rules_oid, "tree") != InvalidAttrNumber;
+	fw_store_trees_ready(trees);
+
 	/* refused rows first, so that sql_firewall.max never leaves one out */
-	if (SPI_execute_with_args("SELECT dbname, rolename, kind, digest, encoding, query, "
+	initStringInfo(&sql);
+	appendStringInfo(&sql, "SELECT dbname, rolename, kind, digest, encoding, query, "
 							  "status = 'refused', base, filters, "
 							  "checks <> '{}' OR 'unassessed' = ANY (traits), "
-							  "coalesce(decided_at::date - date '2000-01-01', 0) "
-							  "FROM sql_firewall.statements "
+							  "coalesce(decided_at::date - date '2000-01-01', 0), "
+							  "%s FROM sql_firewall.statements "
 							  "WHERE status IN ('approved', 'refused') AND "
 							  "fingerprint_version = $1 "
 							  "ORDER BY 7 DESC",
+					 trees ? "tree IS NOT NULL" : "false");
+	if (SPI_execute_with_args(sql.data,
 							  1, types, values, NULL, false, 0) != SPI_OK_SELECT)
 		elog(ERROR, "sql_firewall could not read the rules");
 
@@ -312,6 +321,7 @@ load(void)
 		rule->key.kind = DatumGetInt32(column(i, 3));
 		rule->encoding = DatumGetInt32(column(i, 5));
 		rule->refused = DatumGetBool(column(i, 7));
+		rule->has_tree = DatumGetBool(column(i, 12));
 		/* any flag will do: a flagged rule takes no part in templates */
 		rule->checks = DatumGetBool(column(i, 10)) ? FW_TRAIT_UNASSESSED : 0;
 		read_split(i, 8, 9, &rule->split);
@@ -632,6 +642,67 @@ save_objects(void)
 	return count == SAVE_BATCH;
 }
 
+/* Fill in one batch of trees.  Returns false when there is none left. */
+static bool
+save_trees(void)
+{
+	Oid			types[6] = {NAMEOID, NAMEOID, INT4OID, BYTEAOID, INT4OID,
+	BYTEAOID};
+	FwTree	   *trees = NULL;
+	MemoryContext old = CurrentMemoryContext;
+	int			count = 0;
+
+	begin();
+	if (table_exists() && get_attnum(rules_oid, "tree") != InvalidAttrNumber)
+	{
+		/* delete and reset exclude this, as they do the other saves */
+		if (SPI_execute("LOCK TABLE sql_firewall.statements IN ROW EXCLUSIVE MODE",
+						false, 0) != SPI_OK_UTILITY)
+			elog(ERROR, "sql_firewall could not lock the statements");
+		trees = palloc(SAVE_BATCH * sizeof(FwTree));
+		count = fw_store_unsaved_trees(trees, SAVE_BATCH);
+	}
+	for (int i = 0; i < count; i++)
+	{
+		FwTree	   *tree = &trees[i];
+		bytea	   *digest = palloc(VARHDRSZ + FW_DIGEST_LEN);
+		bytea	   *value = palloc(VARHDRSZ + tree->len);
+		Datum		values[6];
+
+		SET_VARSIZE(digest, VARHDRSZ + FW_DIGEST_LEN);
+		memcpy(VARDATA(digest), tree->key.digest, FW_DIGEST_LEN);
+		SET_VARSIZE(value, VARHDRSZ + tree->len);
+		memcpy(VARDATA(value), tree->data, tree->len);
+		values[0] = NameGetDatum(&tree->key.dbname);
+		values[1] = NameGetDatum(&tree->key.rolename);
+		values[2] = Int32GetDatum(tree->key.kind);
+		values[3] = PointerGetDatum(digest);
+		values[4] = Int32GetDatum(FW_ENCODING_VERSION);
+		values[5] = PointerGetDatum(value);
+		if (SPI_execute_with_args("UPDATE sql_firewall.statements SET tree = $6 "
+								  "WHERE dbname = $1 AND rolename = $2 AND "
+								  "kind = $3 AND digest = $4 AND "
+								  "fingerprint_version = $5 AND tree IS NULL",
+								  6, types, values, NULL, false, 0) != SPI_OK_UPDATE)
+			elog(ERROR, "sql_firewall could not save a tree");
+	}
+	/* the copies live in the transaction's memory: note them before it ends */
+	if (count > 0)
+	{
+		FwTree	   *done = MemoryContextAlloc(old, count * sizeof(FwTree));
+
+		memcpy(done, trees, count * sizeof(FwTree));
+		end();
+		fw_store_saved_trees(done, count);
+		pfree(done);
+	}
+	else
+		end();
+	MemoryContextSwitchTo(old);
+
+	return count == SAVE_BATCH;
+}
+
 static Datum
 names(const NameData *values, int count)
 {
@@ -940,6 +1011,10 @@ fw_saver_main(Datum arg)
 				prune_due |= saved;
 			}
 		}
+		/* after the rows they belong to */
+		if (fw_store_has_unsaved_trees())
+			while (save_trees())
+				CHECK_FOR_INTERRUPTS();
 		/* it reads the table, so not more than once a minute */
 		if (prune_due &&
 			(last_prune == 0 ||

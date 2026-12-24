@@ -1181,6 +1181,15 @@ out=$(sql -c 'ALTER ROLE strict SET sql_firewall.emergency_off = on')
 case $out in *'cannot be changed now'*) ok 'emergency_off: not per role' ;; *) not_ok 'emergency_off: not per role' "$out" ;; esac
 rm -f "$PGDATA/off.sql"
 
+# Stored trees, stripped, are what was hashed.
+settle
+. "$(dirname "$0")/checktrees.sh"
+out=$(check_trees "$(dirname "$0")" 2>&1)
+case $out in
+[1-9]*' trees, 0 that do not hash to their digest') ok "stored trees: $out" ;;
+*) not_ok 'stored trees hash to their digests' "$out" ;;
+esac
+
 # A rules database that can't represent a name: the saver goes on.
 sql -c "CREATE DATABASE latinrules ENCODING 'LATIN1' TEMPLATE template0 LOCALE 'C'" -c 'CREATE TABLE "日" (a int)' >/dev/null
 sql -d latinrules -c 'CREATE EXTENSION sql_firewall' >/dev/null
