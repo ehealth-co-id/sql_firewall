@@ -2,7 +2,7 @@
 # Usage: test/full.sh   (ENGINE as for in-container.sh)
 #
 # Everything to run before a release, all at once: the tests on each version,
-# the digest comparison, pg_upgrade, the packages and the assertion build.
+# the digest comparison, pg_upgrade, the update from a release, the packages and the assertion build.
 # Benchmarks are left out, as they need an idle machine.
 set -u
 engine=${ENGINE:-podman}
@@ -32,6 +32,7 @@ stage versions test/all.sh
 stage module test/swap.sh
 stage digests test/xver.sh
 stage upgrade test/upgrade.sh 15 18
+stage update 'test/update.sh ${OLD:-v1.0.0}'
 stage cassert 'test/cassert.sh && PARTS=swap IMAGE=sql_firewall_cassert:18.4 test/swap.sh 18'
 stage deb 'packaging/build.sh deb 15 && packaging/test.sh deb 15'
 stage rpm 'packaging/build.sh rpm 19 && packaging/test.sh rpm 19'

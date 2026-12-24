@@ -473,6 +473,7 @@ test/all.sh                # 15 to 19, in parallel
 test/full.sh               # everything but the benchmarks, at once
 test/cassert.sh            # assertions and sanitizers
 test/upgrade.sh 15 18      # rules after pg_upgrade
+test/update.sh v1.0.0      # from a release to this tree, and back
 test/bench.sh 18           # cost of enforcing mode
 ```
 

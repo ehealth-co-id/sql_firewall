@@ -43,6 +43,8 @@ building anything, say:
 test/in-container.sh 18    # one version
 test/all.sh                # 15 to 19
 test/full.sh               # everything but the benchmarks
+test/swap.sh               # replacing the rules module
+test/update.sh v1.0.0      # from a release to this tree, and back
 test/bench.sh 18           # cost; needs an idle machine
 ```
 
