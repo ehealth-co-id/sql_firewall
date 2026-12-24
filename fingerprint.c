@@ -2075,7 +2075,7 @@ scratch_begin(MemoryContext *old)
 {
 	MemoryContext scratch = AllocSetContextCreate(CurrentMemoryContext,
 												  "sql_firewall fingerprint",
-												  ALLOCSET_SMALL_SIZES);
+												  ALLOCSET_DEFAULT_SIZES);
 
 	*old = MemoryContextSwitchTo(scratch);
 	return scratch;
