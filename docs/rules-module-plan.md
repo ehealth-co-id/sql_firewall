@@ -4,9 +4,10 @@ Implements [rules-module-handover.md](rules-module-handover.md), cut to what
 swapping needs. Learning will bring new risk checks and
 generalizers, and they must go in without a restart.
 
-Status: steps 1 to 5 are built (`module.c`, `rules/`, `test/swap.sh`); not
-released. The digest of a list can be rebuilt from `x = 1`, so nothing is
-stored.
+Status: the module is built (`module.c`, `rules/`, `test/swap.sh`); not
+released. The generalizer, `keys()` with `keys_report_only` and the one-item
+rule of steps 1, 3 and 4, was built and then removed for
+[question-design.md](question-design.md): the module only holds the checks.
 
 ## The whole design
 

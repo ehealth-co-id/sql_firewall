@@ -3,8 +3,8 @@
 Goal: change generalization and risk rules **without restarting PostgreSQL**, by
 moving them into a second library that each backend loads for itself.
 
-Status: **not started.** Nothing here is built or prototyped. Written against
-commit `bdb9073`.
+Status: a handover, kept as written against commit `bdb9073`. The module was
+since built without generalizers; see [rules-module-plan.md](rules-module-plan.md).
 
 ## Read this first
 

@@ -721,11 +721,6 @@ template_refusal(const Record *record, const Statement *statement)
 		"table not enabled";
 }
 
-/*
- * May the rule of another statement, which the rules module names, allow one
- * that has none?  Like templates, only if no check fires on it.  A refused one
- * stops it.
- */
 /* A statement that can't be told from others: no rule can allow it. */
 static void
 reject_unfingerprinted(FwKind kind, const Statement *statement)
