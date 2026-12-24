@@ -36,8 +36,12 @@ files are built on Debian 12 and the `.rpm` files on Enterprise Linux 9, both fo
 
 ```sh
 sha256sum -c --ignore-missing SHA256SUMS
-sudo apt-get install ./postgresql-18-sql-firewall_1.0.0-1_amd64.deb   # Debian
-sudo dnf install ./sql_firewall_18-1.0.0-1.el9.x86_64.rpm             # EL 9
+# Debian
+sudo apt-get install ./postgresql-18-sql-firewall_VERSION-1_amd64.deb \
+  ./postgresql-18-sql-firewall-rules_VERSION-1_amd64.deb
+# EL 9
+sudo dnf install ./sql_firewall_18-VERSION-1.el9.x86_64.rpm \
+  ./sql_firewall_18-rules-VERSION-1.el9.x86_64.rpm
 ```
 
 Installing changes no configuration and restarts nothing. After an upgrade,
@@ -180,7 +184,7 @@ A change takes a second or two to take effect.
 | `sql_firewall.firewall` | `disabled` | reload, or per role, database, session (superuser) | The mode |
 | `sql_firewall.emergency_off` | off | reload, configuration file only | Stops all checking, whatever the mode of a role or session |
 | `sql_firewall.database` | `postgres` | restart | Database that holds the rules |
-| `sql_firewall.guard_checks` | `unknown_table, unknown_function, unknown_utility` | per role, database, session (superuser) | Checks that block in `guard`; the others only log |
+| `sql_firewall.guard_checks` | `unknown_table, unknown_function, unknown_utility` | per role, database, session (superuser) | Checks that block in `guard`; the others only log. A name that no check has blocks every statement without a rule |
 | `sql_firewall.seal_after_days` | 14 | reload | Days without a new column until another one is `unknown_column` |
 | `sql_firewall.max` | 5000 | restart | Most approved rules; at least 100 |
 | `sql_firewall.query_size` | 1024 bytes | restart | Query text kept per rule, for display |
@@ -320,7 +324,8 @@ statement.
 - For `SELECT`, `INSERT`, `UPDATE`, `DELETE` and `MERGE` the digest covers the
   query tree after name resolution and view expansion. Letter case, aliases, the
   order of `AND` and `OR` operands, the length of an `IN` list of two or more
-  constants (`IN (1)` is `= 1`, which is another statement), the number of
+  constants (`IN (1)` is `= 1`, which is another statement; see
+  [generalizers](#changing-rules-without-a-restart)), the number of
   `VALUES` rows and ordinary constants do not matter.
 - These constants do matter: booleans, values of `reg*` types, and every
   constant of a statement that calls a sensitive function or turns text into a
@@ -375,6 +380,47 @@ it, because a rule would allow it in every database of the set. This includes
 - **Fingerprint version:** rules made for another one are ignored.
 - Superusers can edit the table directly, but use the functions: they also
   forget rules that are waiting to be saved.
+
+## Changing rules without a restart
+
+The risk checks (`no_where`, `constant_or`, `constant_and`, `union` and
+`listed_function`) and *generalizers*, which let the rule of one statement allow
+a similar one, are in a second library, `sql_firewall_rules`. Each connection
+opens it once, so a new file takes effect for new connections; open ones, pooled
+ones included, keep the old.
+
+It is a package of its own. Update only that one, and no restart is needed. From
+source:
+
+```sh
+make -C rules PG_CONFIG=/usr/pgsql-18/bin/pg_config
+sudo make -C rules PG_CONFIG=/usr/pgsql-18/bin/pg_config swap
+```
+
+It must be built for the server's major version. To install a file by hand, copy
+it into the directory that `pg_config --pkglibdir` names under another name, then
+`mv` it to `sql_firewall_rules.so`. **Never copy over the file in use**: that can
+crash the server. To undo, put the old file back the same way. Standbys need it
+too.
+
+If the file is missing or cannot be used, the server log says why, and:
+
+- `guard` still blocks what is unknown. If `guard_checks` names a check of the
+  module, it blocks every statement without a rule.
+- `permissive` does not report those checks.
+- Statements learned or observed get the trait `unassessed`. No template is
+  formed from them or allows them, and they are no candidates. An observed one
+  loses the trait when it runs again with the module; an approved one keeps it.
+
+The module has one generalizer: a rule for `x IN (1, 2)` also allows `x = 3`,
+which is what `x IN (3)` means. It covers statements with at most three such
+comparisons on which no check fires. Refusing the list's rule stops it. As
+shipped it only reports: in `permissive` and `enforcing` the log says "a similar
+rule would allow it". To let it allow them in `enforcing`, build with
+`COPT=-DFW_KEYS_REPORT_ONLY=false`.
+
+To write a check or generalizer, see `sql_firewall_rules.h` and
+`rules/sql_firewall_rules.c`.
 
 ## Upgrade and uninstall
 

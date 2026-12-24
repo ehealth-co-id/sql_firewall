@@ -21,6 +21,7 @@
 #include "storage/ipc.h"
 #include "storage/lwlock.h"
 #include "storage/shmem.h"
+#include "utils/builtins.h"
 #include "utils/hsearch.h"
 #include "utils/timestamp.h"
 
@@ -39,11 +40,13 @@ typedef struct FwShared
 	int			unsaved_columns;
 	pg_atomic_uint64 synced;	/* when the rules were last current; 0 never */
 	pg_atomic_uint64 full_warned;	/* last warning that the rules are full */
+	pg_atomic_uint64 module_warned; /* or that there is no rules module */
 	pg_atomic_uint64 warnings;
 	pg_atomic_uint64 errors;
 	uint64		recorded;		/* entries ever put in recent[] */
 	pg_atomic_uint64 generation;	/* how often the rules were loaded */
 	pg_atomic_uint64 objects_generation;	/* changes to known objects */
+	NameData	check_names[FW_MODULE_CHECKS];	/* of rules modules */
 	FwRecent	recent[FW_MAX_RECENT];
 } FwShared;
 
@@ -135,6 +138,7 @@ fw_store_shmem_startup(void)
 		fw->lock = &GetNamedLWLockTranche("sql_firewall")->lock;
 		pg_atomic_init_u64(&fw->synced, 0);
 		pg_atomic_init_u64(&fw->full_warned, 0);
+		pg_atomic_init_u64(&fw->module_warned, 0);
 		pg_atomic_init_u64(&fw->warnings, 0);
 		pg_atomic_init_u64(&fw->errors, 0);
 		pg_atomic_init_u64(&fw->generation, 1);
@@ -312,6 +316,64 @@ fw_store_check(const FwKey *key)
 	return result;
 }
 
+/* Leave only the keys that the owner has a rule for, approved or refused. */
+void
+fw_store_keep_ruled(const FwKey *owner, FwKeys *keys)
+{
+	FwKey		key = *owner;
+	int			kept = 0;
+
+	LWLockAcquire(fw->lock, LW_SHARED);
+	for (int i = 0; i < keys->count; i++)
+	{
+		FwEntry    *entry;
+
+		memcpy(key.digest, keys->digests[i], FW_DIGEST_LEN);
+		entry = hash_search(fw_rules, &key, HASH_FIND, NULL);
+		if (entry && is_loaded(entry->status))
+			memmove(keys->digests[kept++], keys->digests[i], FW_DIGEST_LEN);
+	}
+	LWLockRelease(fw->lock);
+	keys->count = kept;
+}
+
+/*
+ * Give each of a rules module's checks a flag, the same one for a name in every
+ * session until a restart, and note the name for processes without the module.
+ * Returns false if there are none left.
+ */
+bool
+fw_store_name_checks(const char *const *names, uint32 *flags)
+{
+	bool		fits = true;
+
+	LWLockAcquire(fw->lock, LW_EXCLUSIVE);
+	for (int i = 0; names[i] && fits; i++)
+	{
+		int			slot = 0;
+
+		while (slot < FW_MODULE_CHECKS &&
+			   NameStr(fw->check_names[slot])[0] != '\0' &&
+			   strcmp(NameStr(fw->check_names[slot]), names[i]) != 0)
+			slot++;
+		fits = slot < FW_MODULE_CHECKS;
+		if (fits)
+		{
+			namestrcpy(&fw->check_names[slot], names[i]);
+			flags[i] = FW_MODULE_CHECK(slot);
+		}
+	}
+	LWLockRelease(fw->lock);
+	return fits;
+}
+
+/* Set before the check first fires, and then never changed: needs no lock. */
+const char *
+fw_store_check_name(int i)
+{
+	return fw ? NameStr(fw->check_names[i]) : "";
+}
+
 /*
  * Copy a statement of any status.  uses, of FW_USES_LEN bytes, is set only for
  * one without a rule; otherwise it comes out empty.
@@ -411,12 +473,21 @@ has_role(const FwSeen *seen, const NameData *role)
 	return false;
 }
 
+/* Assessed once is enough: then its checks are known. */
+static uint32
+merge_checks(uint32 seen, uint32 checks)
+{
+	return ((seen | checks) & ~FW_TRAIT_UNASSESSED) |
+		(seen & checks & FW_TRAIT_UNASSESSED);
+}
+
 /* Would noting this again change anything but the count of calls? */
 static bool
 is_news(const FwSeen *seen, FwStatus status, int32 day, uint32 checks,
 		const NameData *role)
 {
-	return seen->day != day || (checks & ~seen->checks) != 0 ||
+	return seen->day != day ||
+		merge_checks(seen->checks, checks) != seen->checks ||
 		(status == FW_PENDING && seen->status == FW_OBSERVED) ||
 		(seen->nroles < FW_MAX_ROLES && !has_role(seen, role));
 }
@@ -514,7 +585,7 @@ fw_store_see(const FwKey *key, FwStatus status, const char *query,
 			seen->saved = false;
 			seen->day = day;
 			seen->nroles = 0;
-			seen->checks = 0;
+			seen->checks = checks;
 			seen->split = *split;
 			pg_atomic_init_u64(&seen->calls, 0);
 			seen->encoding = encoding;
@@ -534,7 +605,7 @@ fw_store_see(const FwKey *key, FwStatus status, const char *query,
 			if (status == FW_PENDING)
 				seen->status = FW_PENDING;
 			seen->day = day;
-			seen->checks |= checks;
+			seen->checks = merge_checks(seen->checks, checks);
 			if (seen->nroles < FW_MAX_ROLES && !has_role(seen, role))
 				seen->roles[seen->nroles++] = *role;
 			memset(FW_SEEN_USES(seen), 0, FW_USES_LEN);
@@ -1210,10 +1281,11 @@ fw_store_count_checks(const char *dbname, const char *rolename, uint32 checks)
 
 	count_key(&key, dbname, rolename, 0);
 	LWLockAcquire(fw->lock, LW_SHARED);
-	for (int i = 0; check <= FW_RISK_LAST; i++, check = 1 << (i - 1))
+	for (int i = 0; i <= FW_RISK_BITS; i++)
 	{
 		CountEntry *entry;
 
+		check = i == 0 ? 0 : (uint32) 1 << (i - 1);
 		if (check != 0 && !(checks & check))
 			continue;
 		key.check = check;
@@ -1378,22 +1450,31 @@ fw_store_foreach(void (*callback) (const FwKey *key, FwStatus status,
 	LWLockRelease(fw->lock);
 }
 
-/*
- * Is it time to report again that the rules are full?  Once a minute for the
- * whole server: otherwise every new statement would add to the log.
- */
-bool
-fw_store_full_warning_due(void)
+/* At most once a minute, so that the log isn't flooded. */
+static bool
+warning_due(pg_atomic_uint64 *warned)
 {
-	uint64		last = pg_atomic_read_u64(&fw->full_warned);
+	uint64		last = pg_atomic_read_u64(warned);
 	TimestampTz now = GetCurrentTimestamp();
 
 	if (last != 0 &&
 		!TimestampDifferenceExceeds((TimestampTz) last, now, 60 * 1000))
 		return false;
 	/* of those that get here together, one wins */
-	return pg_atomic_compare_exchange_u64(&fw->full_warned, &last,
+	return pg_atomic_compare_exchange_u64(warned, &last,
 										  (uint64) now);
+}
+
+bool
+fw_store_full_warning_due(void)
+{
+	return warning_due(&fw->full_warned);
+}
+
+bool
+fw_store_module_warning_due(void)
+{
+	return warning_due(&fw->module_warned);
 }
 
 void

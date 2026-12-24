@@ -15,7 +15,7 @@ for v; do
 	"$engine" build -q --build-arg PG_MAJOR="$v" -t sql_firewall_test:"$v" \
 		-f "$root/test/Containerfile" "$root/test" >/dev/null
 	"$engine" run --rm --network=none -v "$root":/src:ro sql_firewall_test:"$v" sh -c '
-		mkdir /build && cp /src/*.c /src/*.h /src/*.sql /src/*.control /src/Makefile /build &&
+		mkdir /build && cp -r /src/*.c /src/*.h /src/*.sql /src/*.control /src/Makefile /src/rules /build &&
 		make -C /build -s with_llvm=no install >/dev/null &&
 		gosu postgres sh /src/test/xver-run.sh' >"$out/$v" 2>"$out/$v.err" &
 done

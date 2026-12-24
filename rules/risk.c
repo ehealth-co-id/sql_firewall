@@ -2,11 +2,11 @@
  *
  * risk.c
  *		Flag statements that deserve a second look before their rule is kept.
+ *		Included by sql_firewall_rules.c.
  *
- * The flags are logged and reported; they don't block anything yet.  The ones
- * found here must depend only on what the fingerprint encodes: every statement
- * with a digest then has the same flags.  So the values of constants are never
- * looked at.
+ * What is found must depend only on what the fingerprint encodes: every
+ * statement with a digest then has the same flags.  So the values of constants
+ * are never looked at.
  *
  * Copyright (c) 2026, eHealth.co.id (Aksara Digital Indonesia, PT)
  *
@@ -24,38 +24,19 @@
 #include "optimizer/optimizer.h"
 #include "utils/lsyscache.h"
 
-#include "sql_firewall.h"
+#include "sql_firewall_rules.h"
 
-static const struct
-{
-	uint32		flag;
-	const char *name;
-}			risk_names[] =
-
-{
-	{FW_RISK_NO_WHERE, "no_where"},
-	{FW_RISK_CONSTANT_OR, "constant_or"},
-	{FW_RISK_CONSTANT_AND, "constant_and"},
-	{FW_RISK_UNION, "union"},
-	{FW_RISK_LISTED_FUNCTION, "listed_function"},
-	{FW_RISK_COMMENT, "comment"},
-	{FW_RISK_UNKNOWN_TABLE, "unknown_table"},
-	{FW_RISK_UNKNOWN_FUNCTION, "unknown_function"},
-	{FW_RISK_UNKNOWN_UTILITY, "unknown_utility"},
-	{FW_RISK_UNKNOWN_COLUMN, "unknown_column"},
+/* In the order of the numbers below. */
+static const char *const checks[] = {
+	"no_where", "constant_or", "constant_and", "union", "listed_function",
+	NULL
 };
 
-static const struct
-{
-	uint32		flag;
-	const char *name;
-}			trait_names[] =
-
-{
-	{FW_TRAIT_LOCKS, "locks"},
-	{FW_TRAIT_WRITING_CTE, "writing_cte"},
-	{FW_TRAIT_VOLATILE, "volatile_function"},
-};
+#define CHECK_NO_WHERE			(1 << 0)
+#define CHECK_CONSTANT_OR		(1 << 1)
+#define CHECK_CONSTANT_AND		(1 << 2)
+#define CHECK_UNION				(1 << 3)
+#define CHECK_LISTED_FUNCTION	(1 << 4)
 
 /*
  * Functions that delay, run SQL given as text, or reach outside the database's
@@ -83,13 +64,7 @@ typedef struct Target
 	int			depth;
 } Target;
 
-typedef struct Assessment
-{
-	uint32		risks;
-	List	   *functions;		/* OIDs worth telling apart */
-} Assessment;
-
-static bool assess_walker(Node *node, Assessment *found);
+static bool assess_walker(Node *node, uint32 *found);
 
 /* Does the expression name a column of the table being changed? */
 static bool
@@ -141,49 +116,14 @@ has_union(const Node *node)
 }
 
 /*
- * Is this the query of a view?  What it holds was written by the view's owner,
- * not by the statement's author.
- */
-static bool
-is_view(const RangeTblEntry *rte)
-{
-#if PG_VERSION_NUM >= 160000
-	return rte->relkind == RELKIND_VIEW;
-#else
-	/*
-	 * PostgreSQL 15 forgets that the subquery was a view, but keeps the view's
-	 * OLD and NEW entries first in its range table.  No other subquery has a
-	 * view there, as every view a statement names is turned into a subquery.
-	 */
-	const List *rtable = rte->subquery->rtable;
-
-	if (list_length(rtable) < 2)
-		return false;
-	for (int i = 0; i < 2; i++)
-	{
-		const RangeTblEntry *entry = list_nth_node(RangeTblEntry, rtable, i);
-
-		if (entry->rtekind != RTE_RELATION || entry->relkind != RELKIND_VIEW)
-			return false;
-	}
-	return true;
-#endif
-}
-
-/*
  * One query and everything below it.  The range table is walked here, so that
  * row-level security conditions, which are the table owner's, are left out.
  */
 static void
-assess_query(const Query *query, bool recursive_cte, Assessment *found)
+assess_query(const Query *query, bool recursive_cte, uint32 *found)
 {
 	const SetOperationStmt *setop = (const SetOperationStmt *) query->setOperations;
 	ListCell   *lc;
-
-	if (query->rowMarks != NIL)
-		found->risks |= FW_TRAIT_LOCKS;
-	if (query->hasModifyingCTE)
-		found->risks |= FW_TRAIT_WRITING_CTE;
 
 	if ((query->commandType == CMD_UPDATE || query->commandType == CMD_DELETE) &&
 		query->resultRelation > 0)
@@ -192,17 +132,17 @@ assess_query(const Query *query, bool recursive_cte, Assessment *found)
 
 		if (!target_walker(query->jointree ? query->jointree->quals : NULL,
 						   &target))
-			found->risks |= FW_RISK_NO_WHERE;
+			*found |= CHECK_NO_WHERE;
 	}
 
 	/* the UNION that makes a CTE recursive is not one the statement added */
 	if (recursive_cte && setop)
 	{
 		if (has_union(setop->larg) || has_union(setop->rarg))
-			found->risks |= FW_RISK_UNION;
+			*found |= CHECK_UNION;
 	}
 	else if (has_union(query->setOperations))
-		found->risks |= FW_RISK_UNION;
+		*found |= CHECK_UNION;
 
 	foreach(lc, query->cteList)
 	{
@@ -217,7 +157,7 @@ assess_query(const Query *query, bool recursive_cte, Assessment *found)
 
 		if (rte->rtekind == RTE_SUBQUERY)
 		{
-			if (!is_view(rte))
+			if (!fw_is_view(rte))
 				assess_query(rte->subquery, false, found);
 		}
 		else if (rte->rtekind == RTE_FUNCTION)
@@ -243,23 +183,11 @@ is_listed(Oid funcid)
 	return false;
 }
 
-/*
- * Every function a node calls.  Those that only compute from their arguments
- * and come with PostgreSQL are not worth keeping.
- */
 static bool
 note_function(Oid funcid, void *context)
 {
-	Assessment *found = context;
-
-	if (func_volatile(funcid) == PROVOLATILE_VOLATILE)
-		found->risks |= FW_TRAIT_VOLATILE;
 	if (is_listed(funcid))
-		found->risks |= FW_RISK_LISTED_FUNCTION;
-	else if (get_func_namespace(funcid) == PG_CATALOG_NAMESPACE &&
-			 func_volatile(funcid) == PROVOLATILE_IMMUTABLE)
-		return false;
-	found->functions = list_append_unique_oid(found->functions, funcid);
+		*(uint32 *) context |= CHECK_LISTED_FUNCTION;
 	return false;				/* keep looking */
 }
 
@@ -284,12 +212,12 @@ assess_bool(const BoolExpr *expr, uint32 *risks)
 		if (IsA(operand, Const) && !((Const *) operand)->constisnull &&
 			DatumGetBool(((Const *) operand)->constvalue) != is_or)
 			continue;
-		*risks |= is_or ? FW_RISK_CONSTANT_OR : FW_RISK_CONSTANT_AND;
+		*risks |= is_or ? CHECK_CONSTANT_OR : CHECK_CONSTANT_AND;
 	}
 }
 
 static bool
-assess_walker(Node *node, Assessment *found)
+assess_walker(Node *node, uint32 *found)
 {
 	if (node == NULL)
 		return false;
@@ -303,7 +231,7 @@ assess_walker(Node *node, Assessment *found)
 		return false;
 	/* "OR 1 = 1", but not "OR owner = current_user" */
 	if (IsA(node, BoolExpr) && ((BoolExpr *) node)->boolop != NOT_EXPR)
-		assess_bool((BoolExpr *) node, &found->risks);
+		assess_bool((BoolExpr *) node, found);
 	/* also the functions behind operators and casts */
 	(void) check_functions_in_node(node, note_function, found);
 	if (IsA(node, OpExpr))
@@ -314,60 +242,16 @@ assess_walker(Node *node, Assessment *found)
 		if (op->opresulttype == BOOLOID && list_length(op->args) == 2 &&
 			IsA(linitial(op->args), Var) &&
 			equal(linitial(op->args), lsecond(op->args)))
-			found->risks |= FW_RISK_CONSTANT_OR;
+			*found |= CHECK_CONSTANT_OR;
 	}
 	return expression_tree_walker(node, assess_walker, found);
 }
 
-/*
- * The flags of a rewritten query, and in *functions, if not NULL, the OIDs of
- * the functions it calls.
- */
-uint32
-fw_assess_query(const Query *query, List **functions)
+static uint32
+assess(const Query *query)
 {
-	Assessment	found = {FW_RISK_ASSESSED, NIL};
+	uint32		found = 0;
 
 	assess_query(query, false, &found);
-	if (functions)
-		*functions = found.functions;
-	return found.risks;
-}
-
-/* The names of the flags separated by commas, or NULL if there are none. */
-char *
-fw_risk_list(uint32 risks)
-{
-	StringInfoData out;
-
-	initStringInfo(&out);
-	for (int i = 0; i < lengthof(risk_names); i++)
-		if (risks & risk_names[i].flag)
-			appendStringInfo(&out, "%s%s", out.len ? ", " : "",
-							 risk_names[i].name);
-	return out.len ? out.data : NULL;
-}
-
-/* The names of the traits, like fw_risk_list(). */
-char *
-fw_trait_list(uint32 risks)
-{
-	StringInfoData out;
-
-	initStringInfo(&out);
-	for (int i = 0; i < lengthof(trait_names); i++)
-		if (risks & trait_names[i].flag)
-			appendStringInfo(&out, "%s%s", out.len ? ", " : "",
-							 trait_names[i].name);
-	return out.len ? out.data : NULL;
-}
-
-/* The flag of a check's name, or 0 if there is no such check. */
-uint32
-fw_risk_flag(const char *name)
-{
-	for (int i = 0; i < lengthof(risk_names); i++)
-		if (strcmp(risk_names[i].name, name) == 0)
-			return risk_names[i].flag;
-	return 0;
+	return found;
 }

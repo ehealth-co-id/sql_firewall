@@ -12,7 +12,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 case $format in
 deb)
 	image=${3:-docker.io/library/postgres:$major-bookworm}
-	install="apt-get install -y --no-install-recommends /dist/postgresql-$major-sql-firewall_*.deb"
+	install="apt-get install -y --no-install-recommends /dist/postgresql-$major-sql-firewall_*.deb /dist/postgresql-$major-sql-firewall-rules_*.deb"
 	bindir=/usr/lib/postgresql/$major/bin
 	as_postgres='gosu postgres' ;;
 rpm)

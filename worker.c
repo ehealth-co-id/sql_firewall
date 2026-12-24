@@ -286,7 +286,8 @@ load(void)
 
 	/* refused rows first, so that sql_firewall.max never leaves one out */
 	if (SPI_execute_with_args("SELECT dbname, rolename, kind, digest, encoding, query, "
-							  "status = 'refused', base, filters, checks <> '{}', "
+							  "status = 'refused', base, filters, "
+							  "checks <> '{}' OR 'unassessed' = ANY (traits), "
 							  "coalesce(decided_at::date - date '2000-01-01', 0) "
 							  "FROM sql_firewall.statements "
 							  "WHERE status IN ('approved', 'refused') AND "
@@ -311,8 +312,8 @@ load(void)
 		rule->key.kind = DatumGetInt32(column(i, 3));
 		rule->encoding = DatumGetInt32(column(i, 5));
 		rule->refused = DatumGetBool(column(i, 7));
-		/* a flagged rule takes no part in templates */
-		rule->checks = DatumGetBool(column(i, 10)) ? FW_RISK_ASSESSED : 0;
+		/* any flag will do: a flagged rule takes no part in templates */
+		rule->checks = DatumGetBool(column(i, 10)) ? FW_TRAIT_UNASSESSED : 0;
 		read_split(i, 8, 9, &rule->split);
 		rule->day = DatumGetInt32(column(i, 11));
 		if (VARSIZE_ANY_EXHDR(digest) != FW_DIGEST_LEN ||
@@ -774,6 +775,9 @@ save_seen(void)
 								  "THEN 'pending' ELSE s.status END, "
 								  "checks = ARRAY(SELECT DISTINCT c FROM "
 								  "unnest(s.checks || excluded.checks) c ORDER BY c), "
+								  /* assessed now, though it was not then */
+								  "traits = CASE WHEN 'unassessed' = ANY (s.traits) "
+								  "THEN excluded.traits ELSE s.traits END, "
 								  "uses = excluded.uses, "
 								  "uses_complete = excluded.uses_complete, "
 								  "roles = (ARRAY(SELECT DISTINCT r FROM "
@@ -786,7 +790,9 @@ save_seen(void)
 								  "OR s.last_seen < excluded.last_seen "
 								  "OR NOT excluded.checks <@ s.checks "
 								  "OR (cardinality(s.roles) < 3 AND NOT excluded.roles <@ s.roles) "
-								  "OR s.uses <> excluded.uses)",
+								  "OR s.uses <> excluded.uses "
+								  "OR ('unassessed' = ANY (s.traits) AND "
+								  "'unassessed' <> ALL (excluded.traits)))",
 								  16, types, values, nulls, false, 0) != SPI_OK_INSERT)
 			elog(ERROR, "sql_firewall could not save a statement");
 	}

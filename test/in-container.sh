@@ -14,7 +14,7 @@ esac
     -t sql_firewall_test:"$major" -f "$context/Containerfile" "$context" >/dev/null 2>&1) ||
     { echo "building the image for PostgreSQL $major failed" >&2; exit 1; }
 "$engine" run --rm -v "$root":/src:ro sql_firewall_test:"$major" sh -c '
-    mkdir /build && cp /src/*.c /src/*.h /src/*.sql /src/*.control /src/Makefile /build &&
+    mkdir /build && cp -r /src/*.c /src/*.h /src/*.sql /src/*.control /src/Makefile /src/rules /build &&
     perl /src/test/check_fields.pl /src/fingerprint_fields.txt "$(pg_config --includedir-server)" &&
     make -C /build -s with_llvm=no COPT="-Werror" install &&
     gcc -Wall -Werror -I/build -I"$(pg_config --includedir-server)" -o /tmp/decide_test /src/test/decide_test.c /build/decide.o &&

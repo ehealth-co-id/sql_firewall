@@ -2124,6 +2124,7 @@ typedef struct Derived
 	int			nfunctions;
 	Oid		   *functions;
 	FwSplit		split;
+	FwKeys		keys;
 } Derived;
 
 #define FW_MAX_DERIVED	500
@@ -2145,7 +2146,7 @@ derived_find(const uint8 *digest)
 /* changes is names_changes from before they were worked out */
 static void
 derived_add(const uint8 *digest, uint64 changes, uint32 risks,
-			const List *functions, const FwSplit *split)
+			const List *functions, const FwSplit *split, const FwKeys *keys)
 {
 	HASHCTL		info = {.keysize = FW_DIGEST_LEN, .entrysize = sizeof(Derived)};
 	Derived    *derived;
@@ -2175,6 +2176,7 @@ derived_add(const uint8 *digest, uint64 changes, uint32 risks,
 	derived->changes = changes;
 	derived->risks = risks;
 	derived->split = *split;
+	derived->keys = *keys;
 	derived->nfunctions = 0;
 	derived->functions = list_length(functions) == 0 ? NULL :
 		MemoryContextAlloc(derived_context,
@@ -2209,10 +2211,34 @@ output_buffer(void)
 	return &buffer;
 }
 
+/*
+ * The digest alone, for the rules module.  False also for a sensitive call:
+ * its constants matter, and no other rule may allow it.
+ */
+bool
+fw_digest_query(const Query *query, uint8 *digest)
+{
+	Walker		c = {0};
+	MemoryContext old;
+	MemoryContext scratch = scratch_begin(&old);
+	bool		known;
+
+	c.sensitive_names = sensitive_names();
+	c.out = output_buffer();
+	put_node(&c, query);
+	known = !c.unsupported && !c.sensitive;
+	if (known)
+		digest_of(c.out->data, c.out->len, digest);
+	scratch_end(scratch, old);
+	return known;
+}
+
+/* keys may be NULL, like functions */
 bool
 fw_fingerprint_query(const Query *query, uint8 *digest, uint32 *risks,
-					 List **functions, FwSplit *split)
+					 List **functions, FwSplit *split, FwKeys *keys)
 {
+	FwKeys		found;
 	Walker		c = {0};
 	MemoryContext old;
 	MemoryContext scratch = scratch_begin(&old);
@@ -2234,6 +2260,7 @@ fw_fingerprint_query(const Query *query, uint8 *digest, uint32 *risks,
 	if (!c.unsupported)
 		digest_of(c.out->data, c.out->len, digest);
 	*risks = 0;
+	found.count = 0;
 	if (functions)
 		*functions = NIL;
 	memset(split, 0, sizeof(*split));
@@ -2249,6 +2276,7 @@ fw_fingerprint_query(const Query *query, uint8 *digest, uint32 *risks,
 	{
 		*risks = derived->risks;
 		*split = derived->split;
+		found = derived->keys;
 		for (int i = 0; functions && i < derived->nfunctions; i++)
 			*functions = lappend_oid(*functions, derived->functions[i]);
 	}
@@ -2256,11 +2284,14 @@ fw_fingerprint_query(const Query *query, uint8 *digest, uint32 *risks,
 	{
 		List	   *called;
 
-		*risks = fw_assess_query(query, &called);
-		derived_add(digest, changes, *risks, called, split);
+		*risks = fw_find_traits(query, &called) |
+			fw_rules_assess(query, &found);
+		derived_add(digest, changes, *risks, called, split, &found);
 		if (functions)
 			*functions = called;
 	}
+	if (keys)
+		*keys = found;
 	return !c.unsupported;
 }
 
@@ -2310,7 +2341,7 @@ put_inner_query(Walker *c, const Node *inner, bool *unsupported)
 		((const Query *) inner)->commandType == CMD_UTILITY)
 		return false;
 	if (!fw_fingerprint_query((const Query *) inner, digest, &c->risks,
-							  NULL, &split))
+							  NULL, &split, NULL))
 		*unsupported = true;
 	else
 		appendBinaryStringInfo(c->out, (const char *) digest, FW_DIGEST_LEN);

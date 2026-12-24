@@ -18,7 +18,7 @@ printf 'FROM sql_firewall_test:%s\nRUN apt-get update -q && apt-get install -y -
 	sql_firewall_upgrade:"$old-$new" sh -c '
 	set -e
 	for v in $OLD $NEW; do
-		mkdir /build$v && cp /src/*.c /src/*.h /src/*.sql /src/*.control /src/Makefile /build$v
+		mkdir /build$v && cp -r /src/*.c /src/*.h /src/*.sql /src/*.control /src/Makefile /src/rules /build$v
 		make -C /build$v -s with_llvm=no PG_CONFIG=/usr/lib/postgresql/$v/bin/pg_config install >/dev/null
 	done
 	gosu postgres sh /src/test/upgrade-run.sh'

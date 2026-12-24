@@ -24,7 +24,7 @@ printf 'FROM sql_firewall_test:%s\nRUN apt-get update -q && apt-get install -y -
 	-e MODE="${MODE:-permissive}" -e LEARN="${LEARN:-0}" \
 	-e PROTOCOL="${PROTOCOL:-prepared}" -e CLIENTS="${CLIENTS:-8}" \
 	sql_firewall_perf:"$major" sh -c '
-	mkdir /build && cp /src/*.c /src/*.h /src/*.sql /src/*.control /src/Makefile /build &&
+	mkdir /build && cp -r /src/*.c /src/*.h /src/*.sql /src/*.control /src/Makefile /src/rules /build &&
 	make -C /build -s with_llvm=no install >/dev/null &&
 	gosu postgres sh /src/test/profile-run.sh'
 echo "profile in $out"

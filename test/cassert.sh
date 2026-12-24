@@ -12,7 +12,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 	-f "$root/test/Containerfile.cassert" "$root/test" >/dev/null
 "$engine" run --rm -v "$root":/src:ro sql_firewall_cassert:"$version" sh -c '
 	mkdir /build /tmp/reports && chmod 777 /tmp/reports &&
-	cp /src/*.c /src/*.h /src/*.sql /src/*.control /src/Makefile /build &&
+	cp -r /src/*.c /src/*.h /src/*.sql /src/*.control /src/Makefile /src/rules /build &&
 	make -C /build -s with_llvm=no COPT="-Werror" install >/dev/null || exit 1
 	export ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0:abort_on_error=1:log_path=/tmp/reports/asan
 	export UBSAN_OPTIONS=print_stacktrace=1:log_path=/tmp/reports/ubsan

@@ -23,5 +23,12 @@ for f in $(sed -n 's/^test: //p' parallel_schedule); do
 	PG_ABS_SRCDIR=/tmp/regress PG_ABS_BUILDDIR=/tmp PG_LIBDIR=/tmp PG_DLSUFFIX=.so \
 		timeout 120 psql -X -q -d regression -f "sql/$f.sql" >/dev/null 2>&1 || true
 done
-sed -n 's/^.*LOG:  sql_firewall decision: [^,]*, \([a-z]*\), digest \([0-9a-f-]*\): /\1 \2 /p' /tmp/log >/out/decisions
+# one line each, with the risks and uses that follow on lines of their own
+awk '/LOG:  sql_firewall decision: / {
+		if (line) print line
+		sub(/^.*LOG:  sql_firewall decision: [^,]*, /, ""); line = $0; detail = 0; next }
+	/DETAIL:  (Risks|Uses): / && line { sub(/^.*DETAIL:  /, ""); line = line " " $0; detail = 1; next }
+	/^\tUses: / && detail { sub(/^\t/, ""); line = line " " $0; next }
+	{ if (line) print line; line = ""; detail = 0 }
+	END { if (line) print line }' /tmp/log >/out/decisions
 pg_ctl stop -s -m immediate

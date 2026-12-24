@@ -10,6 +10,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: ENGINE=docker test/in-container.sh ${{ matrix.pg }}
+  module:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: ENGINE=docker PARTS=swap test/swap.sh
   sanitizers:
     runs-on: ubuntu-latest
     steps:

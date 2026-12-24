@@ -29,9 +29,10 @@ stage() {
 	} &
 }
 stage versions test/all.sh
+stage module test/swap.sh
 stage digests test/xver.sh
 stage upgrade test/upgrade.sh 15 18
-stage cassert test/cassert.sh
+stage cassert 'test/cassert.sh && PARTS=swap IMAGE=sql_firewall_cassert:18.4 test/swap.sh 18'
 stage deb 'packaging/build.sh deb 15 && packaging/test.sh deb 15'
 stage rpm 'packaging/build.sh rpm 19 && packaging/test.sh rpm 19'
 wait

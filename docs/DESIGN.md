@@ -24,7 +24,9 @@ fingerprint is in [fingerprint-design.md](fingerprint-design.md).
 | `plancarry.c` | carries the digest on a `PlannedStmt` |
 | `normalize.c` | display text; drives the core scanner |
 | `store.c` | rules, statements and known objects in shared memory |
-| `risk.c` | checks and traits of a query tree |
+| `traits.c` | traits of a query tree, and the functions it calls |
+| `module.c` | opens the rules module; names of checks |
+| `rules/` | the rules module: checks and generalizers that can be replaced without a restart |
 | `facts.c` | the tables, columns and functions a plan uses |
 | `template.c` | templates and parents |
 | `worker.c` | the workers between the rule table and shared memory |

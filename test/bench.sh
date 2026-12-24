@@ -22,6 +22,6 @@ esac
     -e CLIENTS="${CLIENTS:-1 $(nproc) $(($(nproc) * 2))}" \
     -e PAIRS="${PAIRS:-15}" -e SECONDS_PER_RUN="${SECONDS_PER_RUN:-5}" \
     -e SCALE="${SCALE:-50}" -e MODE="${MODE:-enforcing}" -e LEARN="${LEARN:-1}" sql_firewall_test:"$major" sh -c '
-    mkdir /build && cp /src/*.c /src/*.h /src/*.sql /src/*.control /src/Makefile /build &&
+    mkdir /build && cp -r /src/*.c /src/*.h /src/*.sql /src/*.control /src/Makefile /src/rules /build &&
     make -C /build -s with_llvm=no install >/dev/null &&
     gosu postgres sh /src/test/bench-run.sh'

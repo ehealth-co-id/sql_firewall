@@ -55,6 +55,18 @@ typedef struct FwSplit
 	uint8		filters[FW_MAX_FILTERS][FW_DIGEST_LEN];	/* sorted */
 } FwSplit;
 
+/*
+ * Digests of other statements whose approved rules may allow this one, from
+ * the rules module.
+ */
+#define FW_MAX_KEYS		14
+
+typedef struct FwKeys
+{
+	int			count;
+	uint8		digests[FW_MAX_KEYS][FW_DIGEST_LEN];
+} FwKeys;
+
 typedef enum FwMode
 {
 	FW_MODE_DISABLED,
@@ -65,19 +77,18 @@ typedef enum FwMode
 } FwMode;
 
 /* Flags of statements that deserve a second look */
-#define FW_RISK_ASSESSED			0x01
-#define FW_RISK_NO_WHERE			0x02
-#define FW_RISK_CONSTANT_OR			0x04
-#define FW_RISK_UNION				0x08
-#define FW_RISK_LISTED_FUNCTION		0x10
-#define FW_RISK_CONSTANT_AND		0x20
-/* found only when a statement without a rule runs, not carried on plans */
+/* found when a statement without a rule runs */
 #define FW_RISK_COMMENT				0x40
 #define FW_RISK_UNKNOWN_TABLE		0x80
 #define FW_RISK_UNKNOWN_FUNCTION	0x100
 #define FW_RISK_UNKNOWN_UTILITY		0x200
 #define FW_RISK_UNKNOWN_COLUMN		0x2000
-#define FW_RISK_LAST				FW_RISK_UNKNOWN_COLUMN
+/* guard_checks names a check that this session doesn't have */
+#define FW_RISK_UNRESOLVED			0x4000
+/* found by the rules module when it is planned, and carried on the plan */
+#define FW_MODULE_CHECKS			14
+#define FW_MODULE_CHECK(i)			((uint32) 1 << (16 + (i)))	/* i: its slot */
+#define FW_RISK_BITS				30	/* of all of the above */
 
 /*
  * What a statement does that keeps it from being listed for approval.  Not
@@ -86,7 +97,8 @@ typedef enum FwMode
 #define FW_TRAIT_LOCKS				0x400	/* FOR UPDATE, FOR SHARE */
 #define FW_TRAIT_WRITING_CTE		0x800
 #define FW_TRAIT_VOLATILE			0x1000	/* calls a volatile function */
-#define FW_TRAITS					0x1C00
+#define FW_TRAIT_UNASSESSED			0x1		/* there was no rules module */
+#define FW_TRAITS					0x1C01
 
 /* counted apart, per database, role and check; 0 is a statement without rule */
 #define FW_MAX_COUNTS	10000
@@ -335,6 +347,9 @@ extern void fw_store_shmem_request(void);
 extern void fw_store_shmem_startup(void);
 extern void fw_require_loaded(void);
 extern FwCheck fw_store_check(const FwKey *key);
+extern void fw_store_keep_ruled(const FwKey *owner, FwKeys *keys);
+extern bool fw_store_name_checks(const char *const *names, uint32 *flags);
+extern const char *fw_store_check_name(int i);
 extern bool fw_store_find(const FwKey *key, char **query, int *encoding,
 						  uint32 *checks, char *uses, FwSplit *split);
 extern bool fw_store_has_room(const FwKey *key);
@@ -390,6 +405,7 @@ extern void fw_store_foreach(void (*callback) (const FwKey *key,
 											   void *arg),
 							 void *arg);
 extern bool fw_store_full_warning_due(void);
+extern bool fw_store_module_warning_due(void);
 extern void fw_count_warning(void);
 extern void fw_count_error(void);
 extern uint64 fw_warning_count(void);
@@ -418,7 +434,8 @@ extern void fw_put_tokens(StringInfo out, const char *query);
 /* fingerprint.c */
 extern bool fw_fingerprint_query(const Query *query, uint8 *digest,
 								 uint32 *risks, List **functions,
-								 FwSplit *split);
+								 FwSplit *split, FwKeys *keys);
+extern bool fw_digest_query(const Query *query, uint8 *digest);
 extern bool fw_fingerprint_utility(const Node *stmt, const char *statement,
 								   uint8 *digest, uint32 *risks);
 extern void fw_sha256(const char *data, int len, uint8 *digest);
@@ -432,12 +449,17 @@ extern char *fw_uses_text(const List *uses);
 /* plancarry.c */
 extern void fw_plan_attach(PlannedStmt *pstmt, const uint8 *digest,
 						   uint32 risks, const List *functions,
-						   const FwSplit *split);
+						   const FwSplit *split, const FwKeys *keys);
 extern bool fw_plan_fetch(const PlannedStmt *pstmt, uint8 *digest,
-						  uint32 *risks, List **functions, FwSplit *split);
+						  uint32 *risks, List **functions, FwSplit *split,
+						  FwKeys *keys);
 
-/* risk.c */
-extern uint32 fw_assess_query(const Query *query, List **functions);
+/* traits.c */
+extern uint32 fw_find_traits(const Query *query, List **functions);
+
+/* module.c */
+extern uint32 fw_rules_assess(const Query *query, FwKeys *keys);
+extern bool fw_keys_report_only(void);
 extern char *fw_risk_list(uint32 risks);
 extern uint32 fw_risk_flag(const char *name);
 extern char *fw_trait_list(uint32 risks);
